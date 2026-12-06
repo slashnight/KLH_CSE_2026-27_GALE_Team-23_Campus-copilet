@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import {
-  Activity, AlertTriangle, BookOpen, Calculator, ChevronDown, ChevronUp, Database, FileText,
+  Activity, AlertTriangle, BookOpen, Calculator, CheckCircle2, ChevronDown, ChevronUp, Database, FileText,
   FolderOpen, FolderPlus, Globe, GraduationCap, History, Loader2, Menu, RefreshCw,
   RotateCcw, Send, ShieldAlert, Sparkles, ThumbsDown, ThumbsUp, Trash2, Upload, Wifi, WifiOff, X,
 } from "lucide-react";
@@ -32,6 +32,7 @@ interface ChatResponse {
   tool_name?: string | null; tool_result?: Record<string, unknown> | null;
   prompt_tokens: number; completion_tokens: number; total_tokens: number; cached_tokens_saved?: number;
   latency_ms: number; retrieval_only_mode: boolean; from_cache?: boolean; cache_similarity?: number | null;
+  verified?: boolean; complexity?: string; thinking_steps?: string[];
 }
 interface ChatMessage { id: string; role: "user" | "assistant"; text: string; promptText?: string; data?: ChatResponse; error?: boolean; }
 
@@ -44,6 +45,7 @@ const LANGUAGES = [
   { code: "hi", label: "हिन्दी" },
   { code: "ta", label: "தமிழ்" },
   { code: "kn", label: "ಕನ್ನಡ" },
+  { code: "ml", label: "മലയാളം" },
   { code: "code_mixed", label: "Tenglish / Hinglish" },
 ];
 
@@ -78,7 +80,10 @@ export default function App() {
   const [ingesting, setIngesting] = useState(false);
   const [toast, setToast] = useState<{ type: "ok" | "err"; text: string } | null>(null);
   const [openCitation, setOpenCitation] = useState<Record<string, Citation | null>>({});
+  const [openThinking, setOpenThinking] = useState<Record<string, boolean>>({});
   const [feedbackMap, setFeedbackMap] = useState<Record<string, 1 | -1>>({});
+  const [thinkingElapsed, setThinkingElapsed] = useState(0);
+  const [activePromptNonEn, setActivePromptNonEn] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const chatEndRef = useRef<HTMLDivElement | null>(null);
@@ -112,6 +117,15 @@ export default function App() {
 
   useEffect(() => { void refreshAll(selectedCourse, historySearch); }, [selectedCourse, historySearch]);
   useEffect(() => { chatEndRef.current?.scrollIntoView({ behavior: "smooth" }); }, [messages, loading]);
+  useEffect(() => {
+    if (!loading) {
+      setThinkingElapsed(0);
+      return;
+    }
+    const start = Date.now();
+    const id = window.setInterval(() => setThinkingElapsed((Date.now() - start) / 1000), 200);
+    return () => window.clearInterval(id);
+  }, [loading]);
 
   async function handleRescan() {
     setIngesting(true);
@@ -176,7 +190,8 @@ export default function App() {
 
   async function handleDeleteDocument(docId: string) {
     try {
-      await fetch(`${API_BASE}/api/v1/documents/${docId}`, { method: "DELETE" });
+      const res = await fetch(`${API_BASE}/api/v1/documents/${docId}`, { method: "DELETE" });
+      if (!res.ok) throw new Error(`Delete failed (${res.status})`);
       if (selectedDocId === docId) setSelectedDocId(null);
       await refreshAll(selectedCourse);
     } catch {
@@ -186,7 +201,8 @@ export default function App() {
 
   async function handleDeleteHistory(traceId: string) {
     try {
-      await fetch(`${API_BASE}/api/v1/history/${traceId}`, { method: "DELETE" });
+      const res = await fetch(`${API_BASE}/api/v1/history/${traceId}`, { method: "DELETE" });
+      if (!res.ok) throw new Error(`Delete failed (${res.status})`);
       await refreshAll(selectedCourse, historySearch);
     } catch {
       showToast("err", "Failed to delete saved Q&A.");
@@ -213,6 +229,11 @@ export default function App() {
   async function sendQuestion(text: string, bypassCache = false) {
     const trimmed = text.trim();
     if (!trimmed || loading) return;
+    const looksNonEn =
+      (language !== "en" && language !== "auto") ||
+      /[^\x00-\x7F]/.test(trimmed) ||
+      /\b(?:in|into|to)\s+(?:telugu|hindi|tamil|kannada|malayalam|tenglish|hinglish)\b/i.test(trimmed);
+    setActivePromptNonEn(looksNonEn);
     const history = messages.filter((m) => !m.error).slice(-16).map((m) => ({ role: m.role, content: m.text }));
     setMessages((prev) => [...prev, { id: `u-${Date.now()}`, role: "user", text: trimmed }]);
     setQuery("");
@@ -242,11 +263,12 @@ export default function App() {
 
   async function handleFeedback(traceId: string, rating: 1 | -1) {
     try {
-      await fetch(`${API_BASE}/api/v1/feedback`, {
+      const res = await fetch(`${API_BASE}/api/v1/feedback`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ trace_id: traceId, rating }),
       });
+      if (!res.ok) throw new Error(`Feedback failed (${res.status})`);
       setFeedbackMap((prev) => ({ ...prev, [traceId]: rating }));
     } catch {
       showToast("err", "Failed to save feedback.");
@@ -543,6 +565,11 @@ export default function App() {
                           <div className="flex items-center gap-2">
                             {msg.data.abstained ? <ShieldAlert className="w-4 h-4 text-amber-400" /> : msg.data.tool_result ? <Calculator className="w-4 h-4 text-sky-400" /> : <Sparkles className="w-4 h-4 text-indigo-400" />}
                             {msg.data.matched_course && <span className="px-2 py-0.5 rounded-md bg-indigo-600/20 border border-indigo-500/30 text-indigo-300 font-medium">{msg.data.matched_course}</span>}
+                            {msg.data.verified && (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-950/50 border border-emerald-700/50 text-emerald-300 text-[11px] font-medium">
+                                <CheckCircle2 className="w-3 h-3" /> Verified{msg.data.complexity ? ` · ${msg.data.complexity}` : ""}
+                              </span>
+                            )}
                             <span className="text-slate-400">{msg.data.llm_model}</span>
                           </div>
                           <span className="font-mono text-[11px] px-2 py-0.5 rounded-md bg-slate-950/80 border border-slate-800 text-violet-300">
@@ -572,6 +599,26 @@ export default function App() {
                       {msg.data?.retrieval_only_mode && (
                         <div className="rounded-lg border border-amber-700/50 bg-amber-950/40 px-3 py-1.5 text-xs text-amber-200 flex items-center gap-1.5">
                           <AlertTriangle className="w-3.5 h-3.5 shrink-0" /> Showing direct excerpt (Ollama llama3.2 unreachable or budget capped).
+                        </div>
+                      )}
+
+                      {msg.data?.thinking_steps && msg.data.thinking_steps.length > 0 && (
+                        <div className="text-[11px]">
+                          <button
+                            type="button"
+                            onClick={() => setOpenThinking((prev) => ({ ...prev, [msg.id]: !prev[msg.id] }))}
+                            className="inline-flex items-center gap-1 text-slate-400 hover:text-indigo-300 transition"
+                          >
+                            {openThinking[msg.id] ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
+                            <span>Read → Thought → Verified ({msg.data.thinking_steps.length} steps)</span>
+                          </button>
+                          {openThinking[msg.id] && (
+                            <ul className="mt-1.5 space-y-1 pl-3 border-l border-indigo-500/40 text-slate-400">
+                              {msg.data.thinking_steps.map((step, i) => (
+                                <li key={i}>{i + 1}. {step}</li>
+                              ))}
+                            </ul>
+                          )}
                         </div>
                       )}
 
@@ -634,9 +681,20 @@ export default function App() {
             )}
 
             {loading && (
-              <div className="flex items-center gap-2.5 text-xs text-slate-400 px-2">
-                <Loader2 className="w-4 h-4 animate-spin text-indigo-400" />
-                <span>Searching {scopeLabel} and generating answer with Ollama llama3.2...</span>
+              <div className="rounded-xl border border-indigo-800/50 bg-indigo-950/20 px-3.5 py-2.5 text-xs text-slate-300 space-y-1">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="flex items-center gap-2 font-medium text-indigo-200">
+                    <Loader2 className="w-4 h-4 animate-spin text-indigo-400 shrink-0" />
+                    {thinkingElapsed < 3
+                      ? "1/3 Reading your entire question..."
+                      : thinkingElapsed < (activePromptNonEn ? 25 : 14)
+                        ? `2/3 Understanding & analyzing ${scopeLabel}...`
+                        : activePromptNonEn
+                          ? "3/3 Deep-verifying facts & polishing multilingual response..."
+                          : "3/3 Verifying accuracy & completeness..."}
+                  </span>
+                  <span className="font-mono text-[11px] text-indigo-300">{thinkingElapsed.toFixed(1)}s</span>
+                </div>
               </div>
             )}
             <div ref={chatEndRef} />

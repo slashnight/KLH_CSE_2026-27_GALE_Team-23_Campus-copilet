@@ -469,6 +469,60 @@ class TestFastAPIGateway(unittest.TestCase):
         self.assertIn("Turn 2", captured_msgs[-1][-1]["content"])
         self.assertIn("75%", r_sum.answer)
 
+    def test_all_subjects_catalog_query_lists_every_indexed_course(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for course in ("AOOP course", "CIS course", "CNNP course", "GEN AI course"):
+                (root / course).mkdir()
+                (root / course / "notes.txt").write_text(f"{course} notes content.", encoding="utf-8")
+            app_main.ingest_folder(app_main.FolderIngestRequest(folder_path=str(root)))
+
+            captured: list[str] = []
+
+            def fake_gen(messages: list[dict[str, str]], **_kw: object) -> LLMResponse:
+                captured.append(messages[-1]["content"])
+                return LLMResponse(
+                    content="1. AOOP course\n2. CIS course\n3. CNNP course\n4. GEN AI course",
+                    provider="ollama",
+                    model="llama3.2:latest",
+                    prompt_tokens=150,
+                    completion_tokens=40,
+                    total_tokens=190,
+                    latency_ms=30.0,
+                    estimated_cost_usd=0.0,
+                )
+
+            with patch.object(app_main.llm_client, "generate", side_effect=fake_gen):
+                res = app_main.chat(
+                    app_main.ChatRequest(
+                        query="what are all the subjects which are given to you till now",
+                        language="auto",
+                    ),
+                    _fake_request(),  # type: ignore[arg-type]
+                )
+
+            self.assertEqual(res.route, "catalog_overview")
+            self.assertEqual(res.matched_course, "All Indexed Courses")
+            for course in ("AOOP course", "CIS course", "CNNP course", "GEN AI course"):
+                self.assertIn(course, captured[0])
+
+    def test_dynamic_token_budget_scales_with_length_complexity_and_language(self) -> None:
+        short_en, tier_s, _ = app_main._compute_dynamic_token_budget("What is TCP?", "en")
+        long_en, tier_l, _ = app_main._compute_dynamic_token_budget(
+            "Explain TCP vs UDP in detail, compare their header structures, reliability mechanisms, and give real-world examples step by step?",
+            "en",
+            wants_examples=True,
+        )
+        long_te, _, _ = app_main._compute_dynamic_token_budget(
+            "Explain TCP vs UDP in detail, compare their header structures, reliability mechanisms, and give real-world examples step by step?",
+            "te",
+            wants_examples=True,
+        )
+        self.assertEqual(tier_s, "concise")
+        self.assertEqual(tier_l, "comprehensive")
+        self.assertGreater(long_en, short_en)
+        self.assertGreater(long_te, long_en)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -48,7 +48,7 @@ _BROAD_QUERY_RE = re.compile(
     r"సారాంశం|అంశాలు|గురించి|చెప్పు|सारांश|विषय|समझा|बताओ",
     re.I,
 )
-_TOKEN_RE = re.compile(r"[\w\u0C00-\u0C7F\u0900-\u097F\u0B80-\u0BFF\u0C80-\u0CFF]+", re.UNICODE)
+_TOKEN_RE = re.compile(r"[\w\u0C00-\u0C7F\u0900-\u097F\u0B80-\u0BFF\u0C80-\u0CFF\u0D00-\u0D7F]+", re.UNICODE)
 _STOPWORDS = {
     "the", "is", "are", "was", "were", "a", "an", "in", "on", "of", "to", "for", "and", "or",
     "what", "how", "when", "where", "which", "who", "can", "i", "my", "do", "does", "be", "with",
@@ -57,10 +57,10 @@ _STOPWORDS = {
     "notes", "pdf", "docx",
 }
 _SUBJECT_ALIASES: list[tuple[re.Pattern[str], str]] = [
-    (re.compile(r"\b(aoop|advanced\s+object\s+oriented|object\s+oriented\s+programming|session\s*[1-9])\b", re.I), "aoop"),
+    (re.compile(r"\b(aoop|advanced\s+object\s+oriented|object\s+oriented\s+programming|session\s*\d+)\b", re.I), "aoop"),
     (re.compile(r"\b(cnnp|cn[\s-]*skill|computer\s+networks?|network\s+programming)\b", re.I), "cnnp"),
-    (re.compile(r"\b(gen\s*ai|genai|gale|generative\s+ai|ai\s+platform|25cs2207e|week\s*[1-9])\b", re.I), "gen ai"),
-    (re.compile(r"\b(cis|cloud\s+infrastructure|cyber\s+information)\b", re.I), "cis"),
+    (re.compile(r"\b(gen\s*ai|genai|gale|generative\s+ai|ai\s+platform|25cs2207e|week\s*\d+)\b", re.I), "gen ai"),
+    (re.compile(r"\b(cis|cdis|cloud\s+infrastructure|cyber\s+information|practical[\s-]*1\.\d|aws\s+(?:cli|lambda|ec2|s3)|mfa\s+for)\b", re.I), "cis"),
 ]
 
 
@@ -111,10 +111,13 @@ def _lexical_score(query: str, document: str, doc_title: str = "", course: str =
         title_tokens = set(_tokenize(re.sub(r"[_\-./\\]+", " ", doc_title)))
         compact_q = re.sub(r"[\s_\-]+", "", query.lower())
         compact_stem = re.sub(r"[\s_\-]+", "", _file_stem(doc_title))
-        if len(compact_stem) >= 4 and compact_stem in compact_q:
+        if len(compact_stem) >= 4 and re.search(rf"{re.escape(compact_stem)}(?!\d)", compact_q):
             base = min(1.0, base + 0.50)
-        elif title_tokens and (set(q_tokens) & title_tokens):
-            base = min(1.0, base + 0.25)
+        elif title_tokens:
+            matched_title = set(q_tokens) & title_tokens
+            if matched_title:
+                title_ratio = len(matched_title) / max(1, len(set(q_tokens)))
+                base = min(1.0, base + 0.25 + 0.15 * title_ratio)
     if course:
         c_short = re.sub(r"\bcourse\b", "", course.lower()).strip()
         if c_short and c_short in query.lower():
@@ -172,6 +175,10 @@ class HybridRetriever:
     def available_courses(self) -> list[str]:
         return sorted({c.course for c in self._in_memory_chunks if c.course})
 
+    def has_course(self, course: str) -> bool:
+        target = course.lower()
+        return any(c.course.lower() == target for c in self._in_memory_chunks)
+
     def retrieve(
         self,
         query: str,
@@ -214,6 +221,17 @@ class HybridRetriever:
                 matched_course=effective_course or per_file[0].course,
                 exhaustive_files=True,
             )
+
+        if not doc_id and filtered and not is_exhaustive_folder_query(query):
+            compact_q = re.sub(r"[\s_\-]+", "", query.lower())
+            named_chunks = [
+                c for c in filtered
+                if (stem := re.sub(r"[\s_\-]+", "", _file_stem(c.doc_title)))
+                and len(stem) >= 4
+                and re.search(rf"{re.escape(stem)}(?!\d)", compact_q)
+            ]
+            if named_chunks:
+                filtered = named_chunks
 
         candidates = [
             _to_retrieved(c, s)

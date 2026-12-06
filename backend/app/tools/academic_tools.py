@@ -93,6 +93,27 @@ _DEFAULT_EXAM_SCHEDULES: dict[str, dict[str, str]] = {
     "25CS3102E": {"course_title": "Distributed Systems & Cloud Security", "exam_date": "2026-05-20", "session": "FN (09:30 AM - 12:30 PM)", "venue": "R&D Block - Hall 210"},
 }
 _COURSE_CODE_RE = re.compile(r"\b(\d{2}[A-Z]{2}\d{4}[A-Z]?)\b", re.I)
+_MONGO_EXAM_COL: Any | None = None
+_MONGO_EXAM_CHECKED: bool = False
+
+
+def _get_exam_collection() -> Any | None:
+    global _MONGO_EXAM_COL, _MONGO_EXAM_CHECKED
+    settings = get_settings()
+    if settings.app_env == "test" or not settings.mongodb_uri:
+        return None
+    if _MONGO_EXAM_CHECKED:
+        return _MONGO_EXAM_COL
+    _MONGO_EXAM_CHECKED = True
+    try:
+        from pymongo import MongoClient
+
+        client = MongoClient(settings.mongodb_uri, serverSelectionTimeoutMS=800)
+        client.admin.command("ping")
+        _MONGO_EXAM_COL = client[settings.mongodb_db]["exam_schedules"]
+    except Exception:
+        _MONGO_EXAM_COL = None
+    return _MONGO_EXAM_COL
 
 
 def calculate_cgpa_target(payload: CalculateCGPATargetInput) -> CalculateCGPATargetResult:
@@ -164,12 +185,10 @@ def check_attendance_eligibility(payload: AttendanceEligibilityInput) -> Attenda
 def get_exam_schedule(payload: ExamScheduleInput) -> ExamScheduleResult:
     code = payload.course_code.strip().upper()
     record = None
-    settings = get_settings()
-    if settings.app_env != "test":
+    col = _get_exam_collection()
+    if col is not None:
         try:
-            from pymongo import MongoClient
-
-            doc = MongoClient(settings.mongodb_uri, serverSelectionTimeoutMS=800)[settings.mongodb_db]["exam_schedules"].find_one({"course_code": code, "semester": payload.semester})
+            doc = col.find_one({"course_code": code, "semester": payload.semester})
             if doc:
                 record = {k: str(doc.get(k, "")) for k in ("course_title", "exam_date", "session", "venue")}
         except Exception:

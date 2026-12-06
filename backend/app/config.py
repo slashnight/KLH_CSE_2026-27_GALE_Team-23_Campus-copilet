@@ -37,6 +37,8 @@ class Settings(BaseSettings):
     mongodb_db: str = os.getenv("MONGODB_DB", "campus_copilot")
     qa_similarity_threshold: float = float(os.getenv("QA_SIMILARITY_THRESHOLD", "0.72"))
     daily_budget_usd: float = float(os.getenv("DAILY_BUDGET_USD", "5.00"))
+    multilingual_min_latency_sec: float = float(os.getenv("MULTILINGUAL_MIN_LATENCY_SEC", "60.0"))
+    enable_verification_pass: bool = os.getenv("ENABLE_VERIFICATION_PASS", "true").lower() == "true"
 
     @property
     def project_root(self) -> Path:

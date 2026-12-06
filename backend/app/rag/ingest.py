@@ -67,20 +67,9 @@ def parse_pdf_pages(pdf_path: Path) -> list[tuple[int, str]]:
     pages: list[tuple[int, str]] = []
     with fitz.open(str(pdf_path)) as doc:
         for idx, page in enumerate(doc, start=1):
-            parts: list[str] = []
             text = (page.get_text("text") or "").strip()
             if text:
-                parts.append(text)
-            if hasattr(page, "find_tables"):
-                try:
-                    for tbl in page.find_tables().tables:
-                        rows = [" | ".join((c or "").strip() for c in row) for row in tbl.extract() if row]
-                        if rows:
-                            parts.append("\n".join(rows))
-                except Exception:
-                    pass
-            if parts:
-                pages.append((idx, "\n\n".join(parts)))
+                pages.append((idx, text))
     return pages
 
 
@@ -199,6 +188,15 @@ class DualStoreIngestor:
         self.store_path = store_path or self.settings.resolve_path(self.settings.knowledge_base_path)
         self.in_memory_chunks: list[DocumentChunk] = []
         self.in_memory_docs: list[dict[str, Any]] = []
+        self._mongo_db: Any | None = None
+        self._mongo_checked: bool = False
+
+    def _compute_doc_id(self, resolved_path: Path) -> str:
+        try:
+            key = str(resolved_path.relative_to(self.settings.project_root.resolve())).replace("\\", "/").lower()
+        except ValueError:
+            key = str(resolved_path).lower()
+        return hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
 
     def load_store(self) -> int:
         if not self.store_path.exists():
@@ -246,20 +244,66 @@ class DualStoreIngestor:
         self.in_memory_chunks = [c for c in self.in_memory_chunks if c.doc_id != doc_id]
         if len(self.in_memory_docs) < before:
             self.save_store()
+            mongo_db = self._get_mongo_db()
+            if mongo_db is not None:
+                try:
+                    mongo_db["documents"].delete_one({"doc_id": doc_id})
+                    mongo_db["pages"].delete_many({"doc_id": doc_id})
+                except Exception:
+                    pass
             return True
         return False
+
+    def prune_missing(self) -> int:
+        """Remove documents/chunks whose source_path no longer exists on disk or duplicate doc_titles."""
+        stale_ids: set[str] = set()
+        kept_docs: list[dict[str, Any]] = []
+        seen_titles: dict[str, dict[str, Any]] = {}
+
+        for doc in self.in_memory_docs:
+            doc_id = str(doc.get("doc_id", ""))
+            src = str(doc.get("source_path", "")).strip()
+            if src and not Path(src).exists():
+                stale_ids.add(doc_id)
+                continue
+            title_key = f"{str(doc.get('course', '')).lower()}::{str(doc.get('doc_title', '')).lower()}"
+            if title_key in seen_titles:
+                prev = seen_titles[title_key]
+                stale_ids.add(str(prev.get("doc_id", "")))
+                kept_docs = [d for d in kept_docs if d.get("doc_id") != prev.get("doc_id")]
+            seen_titles[title_key] = doc
+            kept_docs.append(doc)
+
+        if not stale_ids:
+            return 0
+
+        self.in_memory_docs = kept_docs
+        self.in_memory_chunks = [c for c in self.in_memory_chunks if c.doc_id not in stale_ids]
+        self.save_store()
+        mongo_db = self._get_mongo_db()
+        if mongo_db is not None:
+            try:
+                mongo_db["documents"].delete_many({"doc_id": {"$in": list(stale_ids)}})
+                mongo_db["pages"].delete_many({"doc_id": {"$in": list(stale_ids)}})
+            except Exception:
+                pass
+        return len(stale_ids)
 
     def _get_mongo_db(self) -> Any | None:
         if self.settings.app_env == "test" or not self.settings.mongodb_uri:
             return None
+        if self._mongo_checked:
+            return self._mongo_db
+        self._mongo_checked = True
         try:
             from pymongo import MongoClient
 
             client = MongoClient(self.settings.mongodb_uri, serverSelectionTimeoutMS=1000)
             client.admin.command("ping")
-            return client[self.settings.mongodb_db]
+            self._mongo_db = client[self.settings.mongodb_db]
         except Exception:
-            return None
+            self._mongo_db = None
+        return self._mongo_db
 
     def ingest_file(
         self,
@@ -274,7 +318,7 @@ class DualStoreIngestor:
         persist: bool = True,
     ) -> dict[str, Any]:
         resolved_path = file_path.resolve()
-        doc_id = hashlib.sha256(str(resolved_path).lower().encode("utf-8")).hexdigest()[:12]
+        doc_id = self._compute_doc_id(resolved_path)
         resolved_title = doc_title or file_path.name
         pages = parse_document_pages(file_path)
 
@@ -381,6 +425,7 @@ class DualStoreIngestor:
                 errors.append({"file": str(f), "error": str(exc)})
 
         if ingested:
+            self.prune_missing()
             self.save_store()
         return {
             "folder": str(folder_path.resolve()),
@@ -401,7 +446,10 @@ def main() -> None:
 
     ingestor = DualStoreIngestor()
     ingestor.load_store()
-    print(json.dumps(ingestor.ingest_directory(args.docs_dir, course_override=args.course, chunk_size=args.chunk_size), indent=2, ensure_ascii=False))
+    pruned = ingestor.prune_missing()
+    result = ingestor.ingest_directory(args.docs_dir, course_override=args.course, chunk_size=args.chunk_size)
+    result["pruned_stale_documents"] = pruned
+    print(json.dumps(result, indent=2, ensure_ascii=False))
 
 
 if __name__ == "__main__":

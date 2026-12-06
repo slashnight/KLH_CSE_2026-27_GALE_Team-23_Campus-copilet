@@ -15,7 +15,17 @@ const BACKEND_DIR = path.join(ROOT, "backend");
 const FRONTEND_DIR = path.join(ROOT, "frontend");
 const VENV_PYTHON = path.join(ROOT, ".venv", "Scripts", "python.exe");
 
-const BACKEND_PORT = 8080;
+function readEnvPort(fallback) {
+  if (process.env.BACKEND_PORT) return Number(process.env.BACKEND_PORT) || fallback;
+  try {
+    const envText = fs.readFileSync(path.join(ROOT, ".env"), "utf-8");
+    const m = envText.match(/^\s*BACKEND_PORT\s*=\s*(\d+)/m);
+    if (m) return Number(m[1]) || fallback;
+  } catch {}
+  return fallback;
+}
+
+const BACKEND_PORT = readEnvPort(8080);
 const FRONTEND_PORT = 5173;
 const OLLAMA_URL = "http://127.0.0.1:11434/api/tags";
 

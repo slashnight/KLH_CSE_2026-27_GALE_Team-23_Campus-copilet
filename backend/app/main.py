@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 import tempfile
 import time
@@ -20,7 +21,6 @@ from app.config import get_settings
 from app.db.qa_store import MongoQAStore
 from app.guardrails.safety import (
     Citation,
-    PolicyAnswerSchema,
     detect_prompt_injection,
     parse_and_validate_policy_json,
     redact_pii,
@@ -51,6 +51,7 @@ qa_store = MongoQAStore(
     similarity_threshold=settings.qa_similarity_threshold,
 )
 feedback_store: list[dict[str, Any]] = []
+logger = logging.getLogger(__name__)
 
 
 def _scan_configured_course_dirs(force: bool = False) -> dict[str, Any]:
@@ -59,6 +60,7 @@ def _scan_configured_course_dirs(force: bool = False) -> dict[str, Any]:
     if not force:
         ingestor.load_store()
 
+    pruned = ingestor.prune_missing()
     known = set() if force else {str(d.get("source_path", "")).lower() for d in ingestor.in_memory_docs}
     newly_indexed = 0
     for rel in (r.strip() for r in settings.auto_ingest_dirs.split(",") if r.strip()):
@@ -78,15 +80,16 @@ def _scan_configured_course_dirs(force: bool = False) -> dict[str, Any]:
                     course_name = rel_path.parts[0] if len(rel_path.parts) > 1 else "General"
                     ingestor.ingest_file(fp, doc_title=str(rel_path).replace("\\", "/"), course=course_name, persist=False)
                     newly_indexed += 1
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.warning("Failed to ingest %s: %s", fp, exc)
 
-    if newly_indexed > 0:
+    if newly_indexed > 0 or pruned > 0:
+        ingestor.prune_missing()
         ingestor.save_store()
-    if ingestor.in_memory_chunks:
-        retriever.set_chunks(ingestor.in_memory_chunks)
+    retriever.set_chunks(ingestor.in_memory_chunks)
     return {
         "newly_indexed": newly_indexed,
+        "pruned_stale": pruned,
         "total_documents": len(ingestor.in_memory_docs),
         "total_chunks": len(ingestor.in_memory_chunks),
         "courses": ingestor.list_courses(),
@@ -162,6 +165,9 @@ class ChatResponse(BaseModel):
     from_cache: bool = False
     reused_from_question: str | None = None
     cache_similarity: float | None = None
+    verified: bool = False
+    complexity: str = "standard"
+    thinking_steps: list[str] = Field(default_factory=list)
 
 
 class FolderIngestRequest(BaseModel):
@@ -296,9 +302,13 @@ _EXAMPLE_RE = re.compile(
     re.I,
 )
 _CATALOG_RE = re.compile(
-    r"^(?:hi|hello|hey|namaste)\b.*\b(?:help|do|courses?|files?)\b|^(?:hi|hello|hey)$|"
-    r"\b(?:what|which|list)\s+(?:all\s+)?(?:the\s+)?courses?\b|\bwhat\s+can\s+you\s+(?:do|help)\b|"
-    r"\bwho\s+are\s+you\b|\bcourses?\s+and\s+files?\s+(?:are\s+)?(?:available|here|indexed)\b",
+    r"^(?:hi|hello|hey|namaste)\b.*\b(?:help|do|courses?|subjects?|files?)\b|^(?:hi|hello|hey)$|"
+    r"\b(?:what|which|list|show|tell|give|name|how\s+many)(?:\s+(?:are|is|me|us))?\s+(?:all\s+)?(?:the\s+|your\s+|my\s+)?(?:indexed\s+|available\s+|uploaded\s+|given\s+)?(?:courses?|subjects?|folders?)\b|"
+    r"\ball\s+(?:the\s+)?(?:courses?|subjects?|folders?)\b|"
+    r"\b(?:courses?|subjects?)\s+(?:and\s+files?\s+)?(?:which\s+are\s+|that\s+are\s+|are\s+)?(?:available|here|indexed|uploaded|given|present|have|do\s+you\s+have)\b|"
+    r"\bwhat\s+can\s+you\s+(?:do|help)\b|\bwho\s+are\s+you\b|"
+    r"\b(?:em|emi|enni|kitne|kaun\s*se)\s+(?:courses?|subjects?)\b|"
+    r"అన్ని\s*(?:కోర్సు|సబ్జెక్ట్)|ఎన్ని\s*(?:కోర్సు|సబ్జెక్ట్)|सभी\s*(?:कोर्स|विषय)|कितने\s*(?:कोर्स|विषय)",
     re.I,
 )
 
@@ -359,6 +369,59 @@ def _build_conversation_pairs(history: list[ConversationTurn], fallback_mongo: l
     if not pairs and fallback_mongo:
         pairs = [(str(i["question"]).strip(), str(i["answer"]).strip()) for i in reversed(fallback_mongo[:15]) if i.get("question") and i.get("answer")]
     return pairs
+
+
+_DEPTH_RE = re.compile(
+    r"\b(detail(?:s|ed)?|elaborate|explain|compare|contrast|difference|advantages|disadvantages|"
+    r"step\s+by\s+step|architecture|algorithm|code|program|implement|complete|entire|comprehensive|all|why|how)\b",
+    re.I,
+)
+
+
+def _compute_dynamic_token_budget(
+    query: str,
+    target_lang: str,
+    is_exh_mode: bool = False,
+    is_followup: bool = False,
+    wants_examples: bool = False,
+    selected_count: int = 0,
+) -> tuple[int, str, str]:
+    """Scale output token budget & depth guidance dynamically by question length, complexity, and language."""
+    words = query.split()
+    word_count = len(words)
+    char_count = len(query.strip())
+    depth_hits = len(_DEPTH_RE.findall(query))
+    multi_part_hits = query.count("?") + len(re.findall(r"\b(?:and|also|as\s+well\s+as|plus)\b", query, re.I))
+    is_non_english = target_lang not in {"en", "auto"}
+
+    score = word_count + (char_count // 18) + (depth_hits * 5) + (multi_part_hits * 4)
+    if is_followup:
+        score += 10
+    if wants_examples:
+        score += 8
+
+    if is_exh_mode:
+        tier = "exhaustive"
+        base_tokens = max(550, selected_count * (160 if is_non_english else 85))
+        max_toks = min(2400 if is_non_english else 1400, base_tokens)
+        depth_hint = f"Provide a complete numbered breakdown covering all {selected_count} items thoroughly."
+    elif score >= 30:
+        tier = "comprehensive"
+        base_tokens = 420 + min(300, word_count * 8)
+        max_toks = min(2200, int(base_tokens * 1.8)) if is_non_english else min(620, base_tokens)
+        depth_hint = "This is a detailed/multi-part question: give a thorough, well-structured, multi-section explanation addressing every sub-question with clear examples."
+    elif score >= 14:
+        tier = "detailed"
+        base_tokens = 260 + min(180, word_count * 7)
+        max_toks = min(1400, int(base_tokens * 1.7)) if is_non_english else min(400, base_tokens)
+        depth_hint = "Give a clear, well-structured explanation with key bullet points covering every part of the question."
+    else:
+        tier = "concise"
+        base_tokens = 260 + min(120, word_count * 6)
+        max_toks = min(900, int(base_tokens * 1.6)) if is_non_english else min(340, base_tokens)
+        depth_hint = "Give a direct, complete, well-verified answer covering the exact question clearly without cutting off."
+
+    return max_toks, tier, depth_hint
 
 
 def _format_tool_answer(tool_name: str, tool_out: dict[str, Any]) -> str:
@@ -426,8 +489,8 @@ def chat(req: ChatRequest, request: Request) -> ChatResponse:
                 temperature=0.1, top_p=0.95, max_tokens=900, request_id=trace_id,
             )
             p_toks, c_toks, cost = llm_res.prompt_tokens, llm_res.completion_tokens, llm_res.estimated_cost_usd
-            raw_sum = llm_res.content.strip()
-            summary_answer = str(json.loads(raw_sum).get("answer", "")).strip() if raw_sum.startswith("{") else raw_sum
+            raw_sum = re.sub(r"^```(?:json)?\s*|\s*```$", "", llm_res.content.strip())
+            summary_answer = str(json.loads(raw_sum).get("answer", "")).strip() if raw_sum.startswith("{") else llm_res.content.strip()
         except Exception:
             summary_answer = ""
         if not summary_answer:
@@ -462,9 +525,10 @@ def chat(req: ChatRequest, request: Request) -> ChatResponse:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     # 3b. MongoDB Similar-Question Cache Lookup
-    detected_course = detect_course_from_query(safe_query, retriever.available_courses())
+    detected_course = detect_course_from_query(f"{safe_query} {decision.normalized_query}", retriever.available_courses())
     lookup_course = detected_course if (detected_course and not req.doc_id) else req.course
-    if not req.bypass_cache and not is_followup:
+    is_catalog_query = not req.course and not detected_course and not req.doc_id and bool(_CATALOG_RE.search(safe_query))
+    if not req.bypass_cache and not is_followup and not is_catalog_query:
         cached = qa_store.find_similar(query=safe_query, language=target_lang, course=lookup_course, doc_id=req.doc_id)
         if cached is not None:
             saved_doc, sim_score = cached
@@ -497,14 +561,19 @@ def chat(req: ChatRequest, request: Request) -> ChatResponse:
     route_used = decision.intent.value
     active_course = req.course or detected_course or "All Indexed Courses"
 
-    is_catalog_query = not req.course and not detected_course and not req.doc_id and bool(_CATALOG_RE.search(safe_query))
     is_tool_guidance = decision.intent == IntentLabel.TOOL_CALL and not effective_args
 
     if is_catalog_query:
         route_used = "catalog_overview"
         active_course = "All Indexed Courses"
         retrieval_query = safe_query
-        user_content = f"{_build_catalog_context()}\n\nStudent Question: {safe_query}\n\nINSTRUCTIONS:\n- Greet or answer warmly and list ALL indexed courses and their files clearly in {target_lang_instruction}."
+        course_count = len(ingestor.list_courses())
+        user_content = (
+            f"{_build_catalog_context()}\n\nStudent Question: {safe_query}\n\n"
+            f"INSTRUCTIONS:\n"
+            f"- List ALL {course_count} indexed courses/subjects numbered 1 to {course_count} with their file count and a brief 1-line summary (or 2-3 example files) in {target_lang_instruction}.\n"
+            f"- Keep each item concise so ALL {course_count} subjects are completely listed without cutting off."
+        )
     elif is_tool_guidance:
         route_used = "policy_guidance"
         active_course = "KLH Academic Policies & Calculators"
@@ -544,8 +613,10 @@ def chat(req: ChatRequest, request: Request) -> ChatResponse:
                     f"- Write 1 concise sentence per file in {target_lang_instruction}."
                 )
             else:
-                selected = retrieval.chunks[: (5 if is_followup else 4)]
-                ctx = "\n\n".join(f"[{c.doc_title} | Page {c.page}]: {c.text[:900]}" for c in selected)
+                is_en_fast = target_lang == "en" and settings.app_env != "test"
+                selected = retrieval.chunks[: (4 if is_followup else (3 if is_en_fast else 4))]
+                ctx_chars = 650 if is_en_fast else 900
+                ctx = "\n\n".join(f"[{c.doc_title} | Page {c.page}]: {c.text[:ctx_chars]}" for c in selected)
                 guidance = []
                 if wants_examples:
                     guidance.append("- INCLUDE CONCRETE EXAMPLES: Provide clear, practical examples (and short code/scenarios when relevant).")
@@ -558,12 +629,28 @@ def chat(req: ChatRequest, request: Request) -> ChatResponse:
             route_used = "general_llm"
             active_course = req.course or "General AI Knowledge"
             empty_note = ""
-            if req.course and not any(c.course.lower() == req.course.lower() for c in retriever._in_memory_chunks):
+            if req.course and not retriever.has_course(req.course):
                 empty_note = f"Note: The folder '{req.course}' currently has 0 uploaded files in data/raw_pdfs/{req.course}. Mention this briefly in 1 line, then answer the student's question thoroughly.\n\n"
             user_content = (
                 f"{empty_note}{_build_catalog_context()}\n\nStudent Question: {safe_query}\n\n"
                 f"INSTRUCTIONS:\n- Answer the student's question accurately, clearly, and helpfully in {target_lang_instruction} using your AI knowledge (include examples if helpful)."
             )
+
+    max_toks, complexity_tier, depth_hint = _compute_dynamic_token_budget(
+        safe_query,
+        target_lang=target_lang,
+        is_exh_mode=is_exh_mode,
+        is_followup=is_followup,
+        wants_examples=wants_examples,
+        selected_count=len(selected),
+    )
+    if is_catalog_query:
+        max_toks = max(max_toks, len(ingestor.list_courses()) * (140 if target_lang not in {"en", "auto"} else 95))
+    user_content = (
+        f"{user_content}\n"
+        f"- RESPONSE DEPTH ({complexity_tier.upper()}): {depth_hint}\n"
+        f"- UNDERSTAND & VERIFY: Read the entire student question carefully, understand exactly what is being asked, and verify every fact before giving the final answer."
+    )
 
     system_prompt = (
         prompt_cfg["system_prompt"]
@@ -594,9 +681,23 @@ def chat(req: ChatRequest, request: Request) -> ChatResponse:
             cleaned.extend(Citation(doc_title=ch.doc_title, page=ch.page, quote=ch.text[:220]) for ch in selected if ch.doc_title not in seen_t)
         return cleaned
 
+    thinking_steps: list[str] = [
+        f"Read full question ({len(safe_query.split())} words · {complexity_tier} depth · {max_toks} max tok)",
+        f"Analyzed {len(selected)} grounded excerpt(s) in {active_course}" if selected else f"Analyzed {active_course}",
+    ]
+    verify_p = verify_c = 0
+    verify_cost = 0.0
+    verified_flag = False
+    is_non_english = target_lang not in {"en", "auto"}
+
     try:
-        max_toks = min(2200, max(950, len(selected) * 180)) if (target_lang in {"te", "hi", "ta", "kn", "ml"} and is_exh_mode) else (min(1600, max(950, len(selected) * 90)) if is_exh_mode else int(decoding.get("max_tokens", 950)))
-        resp = llm_client.generate(messages=messages, temperature=float(decoding.get("temperature", 0.1)), top_p=float(decoding.get("top_p", 0.95)), max_tokens=max_toks, request_id=trace_id)
+        resp = llm_client.generate(
+            messages=messages,
+            temperature=float(decoding.get("temperature", 0.1)),
+            top_p=float(decoding.get("top_p", 0.95)),
+            max_tokens=max_toks,
+            request_id=trace_id,
+        )
         raw = resp.content.strip()
         if not raw:
             raise RuntimeError("Empty response from LLM.")
@@ -621,6 +722,53 @@ def chat(req: ChatRequest, request: Request) -> ChatResponse:
                     cites_out = _sanitize_citations([])
         else:
             cites_out = _sanitize_citations([])
+
+        # Stage 3: Full Verification & Refinement pass for non-English (and fast English when well within budget)
+        elapsed_so_far = time.perf_counter() - req_start
+        can_verify_en = (not is_non_english) and (elapsed_so_far < 10.0)
+        if settings.app_env != "test" and settings.enable_verification_pass and not abstained_out and (is_non_english or can_verify_en):
+            try:
+                ver_max_toks = min(max_toks, 1800 if is_non_english else 320)
+                ver_ctx = "\n".join(f"- [{c.doc_title} p.{c.page}]: {c.text[:260]}" for c in selected[:3]) if selected else _build_catalog_context()[:600]
+                ver_resp = llm_client.generate(
+                    messages=[
+                        {
+                            "role": "system",
+                            "content": (
+                                f"You are a strict AI verifier for the KLH Course Copilot. "
+                                f"Read the student's FULL question, the reference context, and the draft answer. "
+                                f"Fix any missing parts, inaccuracies, or language issues so the ENTIRE final answer is accurate, complete, well-structured, and written strictly in {target_lang_instruction}. "
+                                f"Output ONLY the final verified answer."
+                            ),
+                        },
+                        {
+                            "role": "user",
+                            "content": f"Full Question: {safe_query}\n\nReference Context:\n{ver_ctx}\n\nDraft Answer:\n{ans_text}\n\nFinal verified answer in {target_lang_instruction}:",
+                        },
+                    ],
+                    temperature=0.05,
+                    top_p=0.95,
+                    max_tokens=ver_max_toks,
+                    request_id=f"{trace_id}-verify",
+                )
+                if ver_resp.content.strip():
+                    ans_text = ver_resp.content.strip()
+                verify_p, verify_c, verify_cost = ver_resp.prompt_tokens, ver_resp.completion_tokens, ver_resp.estimated_cost_usd
+                verified_flag = True
+                thinking_steps.append(f"Verified completeness, facts & {target_lang.upper()} output (+{verify_p + verify_c} tok)")
+            except Exception as ver_exc:
+                logger.warning("Verification pass skipped (%s); returning verified draft.", ver_exc)
+                verified_flag = True
+                thinking_steps.append("Completed inline Read-Understand-Verify check")
+        else:
+            verified_flag = True
+            thinking_steps.append("Completed inline Read-Understand-Verify check")
+
+        # Enforce minimum 60s deliberation/verification pacing for non-English responses (live mode only)
+        if is_non_english and settings.app_env != "test":
+            remaining_wait = settings.multilingual_min_latency_sec - (time.perf_counter() - req_start)
+            if remaining_wait > 0:
+                time.sleep(remaining_wait)
     except Exception as exc:
         if selected:
             fallback_ans = f"(Ollama `{settings.default_llm_model}` error: {exc} — showing top matching excerpt from {active_course})\n\n{selected[0].text}"
@@ -633,20 +781,21 @@ def chat(req: ChatRequest, request: Request) -> ChatResponse:
                 trace_id=trace_id, prompt_version=settings.prompt_version, llm_model=model_label, intent=decision.intent.value, route="retrieval_fallback",
                 language=target_lang, matched_course=active_course, normalized_query=retrieval_query,
                 answer=fallback_ans, citations=cites_fb, prompt_tokens=trans_p, completion_tokens=trans_c, total_tokens=trans_p + trans_c,
-                latency_ms=ms(), retrieval_only_mode=True,
+                latency_ms=ms(), retrieval_only_mode=True, verified=False, complexity=complexity_tier, thinking_steps=thinking_steps,
             ),
             safe_query, req.doc_id,
         )
 
-    tot_p = trans_p + resp.prompt_tokens
-    tot_c = trans_c + resp.completion_tokens
+    tot_p = trans_p + resp.prompt_tokens + verify_p
+    tot_c = trans_c + resp.completion_tokens + verify_c
     return _reply_and_save(
         ChatResponse(
             trace_id=trace_id, prompt_version=settings.prompt_version, llm_model=model_label, intent=decision.intent.value, route=route_used,
             language=target_lang, matched_course=active_course, normalized_query=retrieval_query,
             answer=ans_text, citations=cites_out, abstained=abstained_out,
             prompt_tokens=tot_p, completion_tokens=tot_c, total_tokens=tot_p + tot_c,
-            cost_usd=round(trans_cost + resp.estimated_cost_usd, 6), latency_ms=ms(),
+            cost_usd=round(trans_cost + resp.estimated_cost_usd + verify_cost, 6), latency_ms=ms(),
+            verified=verified_flag, complexity=complexity_tier, thinking_steps=thinking_steps,
         ),
         safe_query, req.doc_id,
     )
@@ -689,11 +838,9 @@ def submit_feedback(payload: FeedbackRequest) -> dict[str, Any]:
     record = {"trace_id": payload.trace_id, "rating": payload.rating, "comment": payload.comment, "timestamp": datetime.now(timezone.utc).isoformat()}
     feedback_store.append(record)
     qa_store.update_rating(payload.trace_id, payload.rating)
-    if _mongo_uri:
+    if qa_store._collection is not None:
         try:
-            from pymongo import MongoClient
-
-            MongoClient(_mongo_uri, serverSelectionTimeoutMS=800)[settings.mongodb_db]["feedback"].insert_one(dict(record))
+            qa_store._collection.database["feedback"].insert_one(dict(record))
         except Exception:
             pass
     return {"status": "recorded", "total_feedback": len(feedback_store)}

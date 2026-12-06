@@ -11,6 +11,9 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any
 
+from urllib.parse import urlparse
+
+import httpx
 from openai import OpenAI
 from pydantic import BaseModel, Field
 
@@ -59,9 +62,22 @@ def _ollama_root(url: str) -> str:
     return root[:-3] if root.endswith("/v1") else root
 
 
+def _is_local_url(url: str) -> bool:
+    host = (urlparse(url).hostname or "").lower()
+    return host in {"127.0.0.1", "localhost", "::1"}
+
+
+def _urlopen_direct(req_or_url: Any, timeout: float) -> Any:
+    url = req_or_url.full_url if isinstance(req_or_url, urllib.request.Request) else str(req_or_url)
+    if _is_local_url(url):
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        return opener.open(req_or_url, timeout=timeout)
+    return urllib.request.urlopen(req_or_url, timeout=timeout)
+
+
 def check_ollama_status(ollama_base_url: str, target_model: str) -> dict[str, Any]:
     try:
-        with urllib.request.urlopen(f"{_ollama_root(ollama_base_url)}/api/tags", timeout=1.5) as resp:
+        with _urlopen_direct(f"{_ollama_root(ollama_base_url)}/api/tags", timeout=1.5) as resp:
             data = json.loads(resp.read().decode("utf-8"))
         models = [str(m["name"]) for m in data.get("models", []) if m.get("name")]
         base = target_model.split(":")[0].lower()
@@ -80,7 +96,7 @@ def warm_ollama_model_background(ollama_base_url: str, model: str, keep_alive: s
             req = urllib.request.Request(
                 f"{root}/api/generate", data=body, headers={"Content-Type": "application/json"}, method="POST"
             )
-            with urllib.request.urlopen(req, timeout=120):
+            with _urlopen_direct(req, timeout=120):
                 pass
         except Exception:
             pass
@@ -188,12 +204,18 @@ class UnifiedLLMClient:
             mongo_uri=self.settings.mongodb_uri if self.settings.app_env != "test" else None,
             db_name=self.settings.mongodb_db,
         )
+        self._sdk_clients: dict[str, OpenAI] = {}
 
     def _build_sdk_client(self, provider: str) -> OpenAI:
         prov = provider.lower().strip()
+        if prov in self._sdk_clients:
+            return self._sdk_clients[prov]
         if prov == "ollama":
             url = f"{_ollama_root(self.settings.ollama_base_url)}/v1"
-            return OpenAI(base_url=url, api_key="ollama", timeout=360.0, max_retries=0)
+            http_client = httpx.Client(trust_env=False, timeout=360.0) if _is_local_url(url) else None
+            client = OpenAI(base_url=url, api_key="ollama", timeout=360.0, max_retries=0, http_client=http_client)
+            self._sdk_clients[prov] = client
+            return client
         key_map = {
             "gemini": self.settings.gemini_api_key,
             "groq": self.settings.groq_api_key,
@@ -203,7 +225,9 @@ class UnifiedLLMClient:
             raise ValueError(f"Unsupported LLM provider: {provider}")
         if not key_map[prov]:
             raise RuntimeError(f"{prov.upper()}_API_KEY is not configured.")
-        return OpenAI(base_url=_PROVIDER_URLS.get(prov), api_key=key_map[prov], timeout=45.0)
+        client = OpenAI(base_url=_PROVIDER_URLS.get(prov), api_key=key_map[prov], timeout=45.0)
+        self._sdk_clients[prov] = client
+        return client
 
     def generate(
         self,
@@ -234,7 +258,7 @@ class UnifiedLLMClient:
             if response_format is not None:
                 kwargs["response_format"] = response_format
             if provider == "ollama":
-                kwargs["extra_body"] = {"keep_alive": "30m"}
+                kwargs["extra_body"] = {"keep_alive": "30m", "options": {"num_ctx": 4096}}
             resp = self._build_sdk_client(provider).chat.completions.create(**kwargs)
             content = (resp.choices[0].message.content or "") if resp.choices else ""
             if getattr(resp, "usage", None) is not None:

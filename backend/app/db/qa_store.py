@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from difflib import SequenceMatcher
 from typing import Any
 
-_WORD_RE = re.compile(r"[\w\u0C00-\u0C7F\u0900-\u097F\u0B80-\u0BFF\u0C80-\u0CFF]+", re.UNICODE)
+_WORD_RE = re.compile(r"[\w\u0C00-\u0C7F\u0900-\u097F\u0B80-\u0BFF\u0C80-\u0CFF\u0D00-\u0D7F]+", re.UNICODE)
 _NUM_RE = re.compile(r"\b\d+(?:\.\d+)?\b")
 _FILLER_WORDS = {
     "the", "a", "an", "is", "are", "was", "were", "does", "do", "did", "me", "my",
