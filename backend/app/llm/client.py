@@ -13,7 +13,6 @@ from typing import Any
 
 from urllib.parse import urlparse
 
-import httpx
 from openai import OpenAI
 from pydantic import BaseModel, Field
 
@@ -212,7 +211,14 @@ class UnifiedLLMClient:
             return self._sdk_clients[prov]
         if prov == "ollama":
             url = f"{_ollama_root(self.settings.ollama_base_url)}/v1"
-            http_client = httpx.Client(trust_env=False, timeout=360.0) if _is_local_url(url) else None
+            http_client = None
+            if _is_local_url(url):
+                try:
+                    import httpx
+
+                    http_client = httpx.Client(trust_env=False, timeout=360.0)
+                except ImportError:
+                    http_client = None
             client = OpenAI(base_url=url, api_key="ollama", timeout=360.0, max_retries=0, http_client=http_client)
             self._sdk_clients[prov] = client
             return client
