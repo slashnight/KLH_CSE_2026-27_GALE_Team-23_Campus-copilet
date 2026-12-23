@@ -523,6 +523,190 @@ class TestFastAPIGateway(unittest.TestCase):
         self.assertGreater(long_en, short_en)
         self.assertGreater(long_te, long_en)
 
+    def test_mcp_campus_connectors_and_chat_routing(self) -> None:
+        tools_res = app_main.get_mcp_tools()
+        tool_names = {t["name"] for t in tools_res["tools"]}
+        self.assertEqual(
+            tool_names,
+            {"fetch_academic_calendars", "fetch_campus_events", "fetch_klu_erp_portal"},
+        )
+
+        mock_llm = LLMResponse(
+            content="Live MCP response with source link.",
+            provider="ollama",
+            model="llama3.2:latest",
+            prompt_tokens=140,
+            completion_tokens=30,
+            total_tokens=170,
+            latency_ms=20.0,
+            estimated_cost_usd=0.0,
+        )
+        with patch.object(app_main.llm_client, "generate", return_value=mock_llm):
+            r_cal = app_main.chat(
+                app_main.ChatRequest(query="Show the KLH academic calendar for 2026 even sem B.Tech", language="en"),
+                _fake_request(),  # type: ignore[arg-type]
+            )
+            self.assertEqual(r_cal.route, "mcp:fetch_academic_calendars")
+            self.assertIn("klh.edu.in/academic-calendars", r_cal.citations[0].doc_title)
+            self.assertTrue(any("year" in s and "even" in s and "btech" in s for s in r_cal.thinking_steps))
+
+            r_ev = app_main.chat(
+                app_main.ChatRequest(query="What upcoming hackathon workshops are on ACM KLH?", language="en"),
+                _fake_request(),  # type: ignore[arg-type]
+            )
+            self.assertEqual(r_ev.route, "mcp:fetch_campus_events")
+            self.assertIn("acmklh.com/events.html", r_ev.citations[0].doc_title)
+            self.assertTrue(any("hackathon" in s and "upcoming" in s for s in r_ev.thinking_steps))
+
+            r_erp = app_main.chat(
+                app_main.ChatRequest(query="Where can I check my daily college timetable and sports on ERP?", language="en"),
+                _fake_request(),  # type: ignore[arg-type]
+            )
+            self.assertEqual(r_erp.route, "mcp:fetch_klu_erp_portal")
+            self.assertIn("newerp.kluniversity.in", r_erp.citations[0].doc_title)
+
+    def test_models_endpoint_and_per_request_model_switching(self) -> None:
+        models_res = app_main.list_available_models()
+        names = [m["name"] for m in models_res["models"]]
+        self.assertIn("llama3.2:latest", names)
+        self.assertIn("qwen3:4b", names)
+
+        captured_models: list[str | None] = []
+
+        def fake_gen(messages: list[dict[str, str]], **kw: object) -> LLMResponse:
+            m = kw.get("model")
+            captured_models.append(str(m) if m else None)
+            return LLMResponse(
+                content="<think>internal reasoning</think>Clean final answer from Qwen3.",
+                provider="ollama",
+                model=str(m or "llama3.2:latest"),
+                prompt_tokens=100,
+                completion_tokens=40,
+                total_tokens=140,
+                latency_ms=30.0,
+                estimated_cost_usd=0.0,
+            )
+
+        with patch.object(app_main.llm_client, "generate", side_effect=fake_gen):
+            r_qwen = app_main.chat(
+                app_main.ChatRequest(
+                    query="Explain recursion briefly",
+                    language="en",
+                    model="qwen3:4b",
+                    bypass_cache=True,
+                ),
+                _fake_request(),  # type: ignore[arg-type]
+            )
+            self.assertEqual(captured_models[-1], "qwen3:4b")
+            self.assertEqual(r_qwen.llm_model, "ollama/qwen3:4b")
+            self.assertEqual(r_qwen.answer, "Clean final answer from Qwen3.")
+            self.assertNotIn("<think>", r_qwen.answer)
+
+            r_llama = app_main.chat(
+                app_main.ChatRequest(
+                    query="Explain recursion briefly",
+                    language="en",
+                    model="llama3.2:latest",
+                    bypass_cache=True,
+                ),
+                _fake_request(),  # type: ignore[arg-type]
+            )
+            self.assertEqual(captured_models[-1], "llama3.2:latest")
+            self.assertEqual(r_llama.llm_model, "ollama/llama3.2:latest")
+
+            # Cache isolation: asking the SAME question with qwen3:4b (even with bypass_cache=False)
+            # must NOT return the cached llama3.2:latest answer.
+            r_qwen_cached_check = app_main.chat(
+                app_main.ChatRequest(
+                    query="Explain recursion briefly",
+                    language="en",
+                    model="qwen3:4b",
+                    bypass_cache=False,
+                ),
+                _fake_request(),  # type: ignore[arg-type]
+            )
+            self.assertEqual(r_qwen_cached_check.llm_model, "ollama/qwen3:4b")
+            self.assertEqual(r_qwen_cached_check.answer, "Clean final answer from Qwen3.")
+            # Repeating on qwen3:4b CAN hit qwen3:4b's own cache
+            r_qwen_hit = app_main.chat(
+                app_main.ChatRequest(
+                    query="Explain recursion briefly",
+                    language="en",
+                    model="qwen3:4b",
+                    bypass_cache=False,
+                ),
+                _fake_request(),  # type: ignore[arg-type]
+            )
+            self.assertTrue(r_qwen_hit.from_cache)
+            self.assertEqual(r_qwen_hit.llm_model, "ollama/qwen3:4b")
+
+        # Also verify Ollama's standalone closing </think> tag format is stripped cleanly
+        cleaned, stripped = app_main._strip_think_tags("Okay, the user asks... </think>\n\nCloud Infrastructure covers AWS EC2 and S3.")
+        self.assertTrue(stripped)
+        self.assertEqual(cleaned, "Cloud Infrastructure covers AWS EC2 and S3.")
+
+        # Also verify unclosed reasoning preamble ("Okay, let me tackle...") is stripped cleanly
+        cleaned2, stripped2 = app_main._strip_think_tags(
+            "Okay, let me tackle this student question step by step. The student asked \"explain about this completely\".\n\n"
+            "AOOP covers encapsulation, inheritance, and polymorphism in Java."
+        )
+        self.assertTrue(stripped2)
+        self.assertEqual(cleaned2, "AOOP covers encapsulation, inheritance, and polymorphism in Java.")
+
+        # Echoed question lines are stripped from every answer
+        echoed = app_main._clean_answer_text(
+            "Question: What is encapsulation?\n\nEncapsulation bundles data and methods inside a class.",
+            "What is encapsulation?",
+        )
+        self.assertEqual(echoed, "Encapsulation bundles data and methods inside a class.")
+
+    def test_multi_course_checkbox_scoping_reads_only_selected_courses(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name, text in (
+                ("AOOP course", "AOOP covers polymorphism and encapsulation."),
+                ("CIS course", "CIS covers AWS S3 and Lambda security."),
+                ("CNNP course", "CNNP covers TCP/UDP socket programming."),
+            ):
+                (root / name).mkdir()
+                (root / name / "notes.txt").write_text(text, encoding="utf-8")
+            app_main.ingest_folder(app_main.FolderIngestRequest(folder_path=str(root)))
+
+            captured_prompts: list[str] = []
+
+            def fake_gen(messages: list[dict[str, str]], **_kw: object) -> LLMResponse:
+                captured_prompts.append(messages[-1]["content"])
+                return LLMResponse(
+                    content="Scoped answer.",
+                    provider="ollama",
+                    model="llama3.2:latest",
+                    prompt_tokens=80,
+                    completion_tokens=20,
+                    total_tokens=100,
+                    latency_ms=15.0,
+                    estimated_cost_usd=0.0,
+                )
+
+            with patch.object(app_main.llm_client, "generate", side_effect=fake_gen):
+                # Even though the question mentions CNNP, checkbox selection restricts strictly to AOOP + CIS
+                res = app_main.chat(
+                    app_main.ChatRequest(
+                        query="Explain polymorphism, AWS Lambda, and TCP sockets",
+                        language="en",
+                        courses=["AOOP course", "CIS course"],
+                        bypass_cache=True,
+                    ),
+                    _fake_request(),  # type: ignore[arg-type]
+                )
+            self.assertFalse(res.abstained)
+            self.assertIn("AOOP course", captured_prompts[-1])
+            self.assertIn("CIS course", captured_prompts[-1])
+            self.assertNotIn("CNNP course/notes.txt", captured_prompts[-1])
+
+            # Documents endpoint also supports comma-separated multi-course filtering
+            docs = app_main.list_documents(course="AOOP course,CIS course")
+            self.assertEqual({d["course"] for d in docs["documents"]}, {"AOOP course", "CIS course"})
+
 
 if __name__ == "__main__":
     unittest.main()

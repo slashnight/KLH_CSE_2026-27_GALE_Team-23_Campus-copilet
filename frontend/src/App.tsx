@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import {
-  Activity, AlertTriangle, BookOpen, Calculator, CheckCircle2, ChevronDown, ChevronUp, Database, FileText,
+  Activity, AlertTriangle, BookOpen, Calculator, CheckCircle2, ChevronDown, ChevronUp, Cpu, Database, FileText,
   FolderOpen, FolderPlus, Globe, GraduationCap, History, Loader2, Menu, RefreshCw,
   RotateCcw, Send, ShieldAlert, Sparkles, ThumbsDown, ThumbsUp, Trash2, Upload, Wifi, WifiOff, X,
 } from "lucide-react";
@@ -21,10 +21,17 @@ interface HealthInfo {
   status: string;
   llm_model: string;
   ollama_connected?: boolean;
+  ollama_models?: string[];
   mongodb_connected?: boolean;
   saved_qa_count?: number;
   indexed_documents: number;
   token_stats?: TokenStats;
+}
+interface ModelOption {
+  name: string;
+  installed: boolean;
+  default: boolean;
+  description: string;
 }
 interface ChatResponse {
   trace_id: string; prompt_version: string; llm_model: string; intent: string; route: string; language: string;
@@ -58,10 +65,44 @@ const DEFAULT_CARDS = [
   { tag: "GEN AI · Tenglish", prompt: "GEN AI Week 3 lo em topics unnayi simple ga cheppandi?" },
 ];
 
+interface FolderTreeNode {
+  name: string;
+  path: string;
+  folders: Map<string, FolderTreeNode>;
+  files: IndexedDocument[];
+}
+
+function buildFolderTree(docs: IndexedDocument[]): FolderTreeNode {
+  const root: FolderTreeNode = { name: "", path: "", folders: new Map(), files: [] };
+  for (const doc of docs) {
+    const rawParts = (doc.doc_title || doc.filename).replace(/\\/g, "/").split("/").filter(Boolean);
+    const parts = rawParts.length > 0 ? rawParts : [doc.course || "General", doc.filename];
+    const dirParts = parts.slice(0, -1);
+    let node = root;
+    let curPath = "";
+    for (const seg of dirParts) {
+      curPath = curPath ? `${curPath}/${seg}` : seg;
+      let next = node.folders.get(seg);
+      if (!next) {
+        next = { name: seg, path: curPath, folders: new Map(), files: [] };
+        node.folders.set(seg, next);
+      }
+      node = next;
+    }
+    node.files.push(doc);
+  }
+  return root;
+}
+
 export default function App() {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [query, setQuery] = useState("");
   const [language, setLanguage] = useState("auto");
+  const [selectedModel, setSelectedModel] = useState("llama3.2:latest");
+  const [modelOptions, setModelOptions] = useState<ModelOption[]>([
+    { name: "llama3.2:latest", installed: true, default: true, description: "Fast & lightweight" },
+    { name: "qwen3:4b", installed: true, default: false, description: "Deeper reasoning & multilingual" },
+  ]);
   const [loading, setLoading] = useState(false);
   const [health, setHealth] = useState<HealthInfo | null>(null);
   const [backendOnline, setBackendOnline] = useState<boolean | null>(null);
@@ -69,7 +110,10 @@ export default function App() {
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [sidebarTab, setSidebarTab] = useState<"courses" | "history">("courses");
   const [courses, setCourses] = useState<CourseSummary[]>([]);
-  const [selectedCourse, setSelectedCourse] = useState<string | null>(null);
+  const [selectedCourses, setSelectedCourses] = useState<string[]>([]);
+  const [skipRag, setSkipRag] = useState(false);
+  const [expandedFolders, setExpandedFolders] = useState<Record<string, boolean>>({});
+  const [allDocuments, setAllDocuments] = useState<IndexedDocument[]>([]);
   const [documents, setDocuments] = useState<IndexedDocument[]>([]);
   const [selectedDocId, setSelectedDocId] = useState<string | null>(null);
   const [qaHistory, setQaHistory] = useState<SavedQAItem[]>([]);
@@ -88,34 +132,71 @@ export default function App() {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const chatEndRef = useRef<HTMLDivElement | null>(null);
 
+  const selectedCourse = selectedCourses.length === 1 ? selectedCourses[0] : null;
+  const selectedCoursesParam = selectedCourses.join(",");
+
+  function toggleCourseSelection(courseName: string) {
+    setSelectedDocId(null);
+    setSkipRag(false);
+    setSelectedCourses((prev) =>
+      prev.includes(courseName) ? prev.filter((c) => c !== courseName) : [...prev, courseName]
+    );
+  }
+
+  function toggleFolderOpen(folderPathKey: string) {
+    setExpandedFolders((prev) => ({ ...prev, [folderPathKey]: !prev[folderPathKey] }));
+  }
+
+  function selectAllCoursesMode() {
+    setSkipRag(false);
+    setSelectedCourses([]);
+    setSelectedDocId(null);
+  }
+
+  function selectNoneMode() {
+    setSkipRag(true);
+    setSelectedCourses([]);
+    setSelectedDocId(null);
+  }
+
   const showToast = (type: "ok" | "err", text: string) => {
     setToast({ type, text });
     window.setTimeout(() => setToast(null), 5000);
   };
 
-  async function refreshAll(courseFilter = selectedCourse, searchQ = historySearch) {
+  async function refreshAll(courseFilter: string | null = selectedCoursesParam, searchQ = historySearch) {
     try {
+      const filterStr = courseFilter || "";
       const hp = new URLSearchParams({ limit: "40" });
-      if (courseFilter) hp.set("course", courseFilter);
+      if (filterStr && !filterStr.includes(",")) hp.set("course", filterStr);
       if (searchQ.trim()) hp.set("search", searchQ.trim());
 
-      const [hRes, cRes, dRes, qaRes] = await Promise.all([
+      const [hRes, cRes, dRes, allDRes, qaRes, mRes] = await Promise.all([
         fetch(`${API_BASE}/health`),
         fetch(`${API_BASE}/api/v1/courses`),
-        fetch(courseFilter ? `${API_BASE}/api/v1/documents?course=${encodeURIComponent(courseFilter)}` : `${API_BASE}/api/v1/documents`),
+        fetch(filterStr ? `${API_BASE}/api/v1/documents?course=${encodeURIComponent(filterStr)}` : `${API_BASE}/api/v1/documents`),
+        fetch(`${API_BASE}/api/v1/documents`),
         fetch(`${API_BASE}/api/v1/history?${hp.toString()}`),
+        fetch(`${API_BASE}/api/v1/models`),
       ]);
       if (hRes.ok) { setHealth(await hRes.json()); setBackendOnline(true); } else setBackendOnline(false);
       if (cRes.ok) setCourses((await cRes.json()).courses || []);
       if (dRes.ok) setDocuments((await dRes.json()).documents || []);
+      if (allDRes.ok) setAllDocuments((await allDRes.json()).documents || []);
       if (qaRes.ok) setQaHistory((await qaRes.json()).items || []);
+      if (mRes.ok) {
+        const mData = await mRes.json();
+        if (Array.isArray(mData.models) && mData.models.length > 0) {
+          setModelOptions(mData.models);
+        }
+      }
     } catch {
       setBackendOnline(false);
       setHealth(null);
     }
   }
 
-  useEffect(() => { void refreshAll(selectedCourse, historySearch); }, [selectedCourse, historySearch]);
+  useEffect(() => { void refreshAll(selectedCoursesParam, historySearch); }, [selectedCoursesParam, historySearch]);
   useEffect(() => { chatEndRef.current?.scrollIntoView({ behavior: "smooth" }); }, [messages, loading]);
   useEffect(() => {
     if (!loading) {
@@ -242,7 +323,7 @@ export default function App() {
       const res = await fetch(`${API_BASE}/api/v1/chat`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ query: trimmed, language, course: selectedCourse, doc_id: selectedDocId, bypass_cache: bypassCache, history }),
+        body: JSON.stringify({ query: trimmed, language, model: selectedModel || undefined, course: selectedCourse, courses: selectedCourses, skip_rag: skipRag, doc_id: selectedDocId, bypass_cache: bypassCache, history }),
       });
       if (!res.ok) throw new Error(`Backend error (${res.status}): ${await res.text()}`);
       const data: ChatResponse = await res.json();
@@ -280,8 +361,76 @@ export default function App() {
   const sessionTotalTokens = sessionPromptTokens + sessionCompletionTokens;
   const tokStats = health?.token_stats;
 
-  const activeDoc = documents.find((d) => d.doc_id === selectedDocId);
-  const scopeLabel = activeDoc ? activeDoc.doc_title : selectedCourse || "All Courses (Auto-Detect)";
+  const activeDoc = allDocuments.find((d) => d.doc_id === selectedDocId) || documents.find((d) => d.doc_id === selectedDocId);
+  const folderTree = buildFolderTree(allDocuments);
+  const scopeLabel = activeDoc
+    ? activeDoc.doc_title
+    : skipRag
+      ? "Links / Web Only"
+      : selectedCourses.length === 1
+        ? selectedCourses[0]
+        : selectedCourses.length > 1
+          ? `${selectedCourses.length} Selected Courses`
+          : "All Courses (Auto-Detect)";
+
+  function renderFolderChildren(node: FolderTreeNode, depth = 1): React.ReactNode {
+    const subFolders = Array.from(node.folders.values()).sort((a, b) => a.name.localeCompare(b.name));
+    const sortedFiles = [...node.files].sort((a, b) => a.filename.localeCompare(b.filename));
+    return (
+      <div className="space-y-0.5 pl-3 border-l border-slate-800/80 ml-3 mt-0.5">
+        {subFolders.map((sub) => {
+          const isOpen = !!expandedFolders[sub.path];
+          return (
+            <div key={sub.path}>
+              <button
+                type="button"
+                onClick={() => toggleFolderOpen(sub.path)}
+                className="w-full flex items-center gap-1.5 px-2 py-1 rounded-lg text-[11px] text-slate-300 hover:bg-slate-800/80 hover:text-white text-left transition"
+              >
+                {isOpen ? <ChevronDown className="w-3 h-3 shrink-0 text-indigo-400" /> : <ChevronUp className="w-3 h-3 shrink-0 rotate-90 text-slate-500" />}
+                <FolderOpen className={`w-3.5 h-3.5 shrink-0 ${isOpen ? "text-indigo-400" : "text-slate-400"}`} />
+                <span className="truncate flex-1">{sub.name}</span>
+              </button>
+              {isOpen && renderFolderChildren(sub, depth + 1)}
+            </div>
+          );
+        })}
+        {sortedFiles.map((doc) => {
+          const shortName = doc.doc_title.split("/").pop() || doc.filename;
+          const isSelected = selectedDocId === doc.doc_id;
+          return (
+            <div
+              key={doc.doc_id}
+              className={`group flex items-center justify-between gap-1 px-2 py-1 rounded-lg text-[11px] transition ${
+                isSelected ? "bg-indigo-600/25 border border-indigo-500/50 text-indigo-100" : "text-slate-300 hover:bg-slate-800/70 border border-transparent"
+              }`}
+            >
+              <button
+                type="button"
+                onClick={() => {
+                  setSkipRag(false);
+                  setSelectedDocId(isSelected ? null : doc.doc_id);
+                }}
+                className="flex items-center gap-1.5 min-w-0 flex-1 text-left"
+                title={doc.doc_title}
+              >
+                <span className="uppercase text-[9px] font-mono px-1 py-0.5 rounded bg-slate-800 text-indigo-300 shrink-0">{doc.file_type}</span>
+                <span className="truncate">{shortName}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleDeleteDocument(doc.doc_id)}
+                className="opacity-0 group-hover:opacity-100 text-slate-500 hover:text-rose-400 p-0.5"
+                title="Remove file"
+              >
+                <Trash2 className="w-3 h-3" />
+              </button>
+            </div>
+          );
+        })}
+      </div>
+    );
+  }
   const starterCards = activeDoc
     ? [
         { tag: `${activeDoc.course} · English`, prompt: `What does ${activeDoc.filename} explain? Summarize the key points.` },
@@ -308,7 +457,7 @@ export default function App() {
             </div>
             <div className="truncate">
               <div className="text-sm font-semibold tracking-tight truncate">KLH Course Copilot</div>
-              <div className="text-[11px] text-slate-400 truncate">Ollama {health?.llm_model || "llama3.2"}</div>
+              <div className="text-[11px] text-violet-300 truncate">Active: {selectedModel}</div>
             </div>
           </div>
           <button type="button" onClick={() => setSidebarOpen(false)} className="p-1 rounded-md text-slate-400 hover:bg-slate-800 hover:text-slate-200 lg:hidden" aria-label="Close sidebar">
@@ -324,7 +473,11 @@ export default function App() {
             <span className="flex items-center gap-1.5 font-medium truncate">
               {backendOnline ? <Wifi className="w-3.5 h-3.5 shrink-0" /> : <WifiOff className="w-3.5 h-3.5 shrink-0" />}
               <span className="truncate">
-                {backendOnline && health?.ollama_connected ? `Ollama ${health.llm_model} Ready` : backendOnline ? "Backend On · Ollama Offline" : "Backend Offline"}
+                {backendOnline && health?.ollama_connected
+                  ? (modelOptions.find((m) => m.name === selectedModel)?.installed !== false
+                    ? `${selectedModel} Ready`
+                    : `${selectedModel} Not Pulled`)
+                  : backendOnline ? "Backend On · Ollama Offline" : "Backend Offline"}
               </span>
             </span>
             <button type="button" onClick={() => void refreshAll(selectedCourse, historySearch)} className="opacity-75 hover:opacity-100 shrink-0" title="Refresh connection">
@@ -341,12 +494,12 @@ export default function App() {
             </span>
           </div>
 
-          {/* Live llama3.2 Token Meter */}
+          {/* Live Selected Model Token Meter */}
           <div className="rounded-lg border border-violet-800/50 bg-violet-950/25 px-2.5 py-1.5 text-[11px] text-violet-200 space-y-0.5">
             <div className="flex items-center justify-between font-medium">
-              <span className="flex items-center gap-1.5">
+              <span className="flex items-center gap-1.5 truncate">
                 <Activity className="w-3 h-3 text-violet-400 shrink-0" />
-                llama3.2 Tokens
+                <span className="truncate">{selectedModel} Tokens</span>
               </span>
               <span className="font-mono text-violet-100">
                 {(tokStats?.total_tokens ?? sessionTotalTokens).toLocaleString()} tok
@@ -413,17 +566,68 @@ export default function App() {
               </button>
             </div>
 
-            <button type="button" onClick={() => { setSelectedCourse(null); setSelectedDocId(null); }} className={`w-full flex items-center justify-between px-3 py-2 rounded-xl text-xs font-medium transition ${selectedCourse === null ? "bg-indigo-600 text-white shadow-sm" : "text-slate-300 hover:bg-slate-800"}`}>
-              <span className="flex items-center gap-2 truncate"><Sparkles className="w-3.5 h-3.5 shrink-0" /> All Courses</span>
-              <span className="text-[11px] opacity-80">{health?.indexed_documents ?? documents.length}</span>
-            </button>
+            <label className={`w-full flex items-center justify-between px-3 py-2 rounded-xl text-xs font-medium transition cursor-pointer ${!skipRag && selectedCourses.length === 0 ? "bg-indigo-600 text-white shadow-sm" : "text-slate-300 hover:bg-slate-800"}`}>
+              <span className="flex items-center gap-2 truncate">
+                <input
+                  type="checkbox"
+                  checked={!skipRag && selectedCourses.length === 0}
+                  onChange={selectAllCoursesMode}
+                  className="w-3.5 h-3.5 rounded border-slate-500 accent-indigo-400 cursor-pointer shrink-0"
+                  aria-label="Select All Courses"
+                />
+                <Sparkles className="w-3.5 h-3.5 shrink-0" /> All Courses
+              </span>
+              <span className="text-[11px] opacity-80">{health?.indexed_documents ?? allDocuments.length}</span>
+            </label>
 
-            {courses.map((c) => (
-              <button key={c.course} type="button" onClick={() => { setSelectedCourse(selectedCourse === c.course ? null : c.course); setSelectedDocId(null); }} className={`w-full flex items-center justify-between px-3 py-2 rounded-xl text-xs font-medium transition ${selectedCourse === c.course ? "bg-indigo-600 text-white shadow-sm" : "text-slate-300 hover:bg-slate-800"}`}>
-                <span className="flex items-center gap-2 truncate"><FolderOpen className="w-3.5 h-3.5 shrink-0" /><span className="truncate">{c.course}</span></span>
-                <span className="text-[11px] opacity-80 shrink-0">{c.document_count}</span>
-              </button>
-            ))}
+            <label className={`w-full flex items-center justify-between px-3 py-1.5 rounded-xl text-xs font-medium transition cursor-pointer ${skipRag ? "bg-emerald-600/80 text-white shadow-sm ring-1 ring-emerald-400/50" : "text-slate-300 hover:bg-slate-800"}`}>
+              <span className="flex items-center gap-2 truncate">
+                <input
+                  type="checkbox"
+                  checked={skipRag}
+                  onChange={() => (skipRag ? selectAllCoursesMode() : selectNoneMode())}
+                  className="w-3.5 h-3.5 rounded border-slate-500 accent-emerald-400 cursor-pointer shrink-0"
+                  aria-label="None (Links and Web only)"
+                />
+                <Globe className="w-3.5 h-3.5 shrink-0" /> None (Links / Web)
+              </span>
+            </label>
+
+            {courses.map((c) => {
+              const checked = !skipRag && selectedCourses.includes(c.course);
+              const isOpen = !!expandedFolders[c.course];
+              const courseNode = folderTree.folders.get(c.course);
+              return (
+                <div key={c.course} className="space-y-0.5">
+                  <div className={`w-full flex items-center justify-between px-2.5 py-2 rounded-xl text-xs font-medium transition ${checked ? "bg-indigo-600/85 text-white shadow-sm ring-1 ring-indigo-400/50" : "text-slate-300 hover:bg-slate-800"}`}>
+                    <div className="flex items-center gap-2 min-w-0 flex-1">
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={() => toggleCourseSelection(c.course)}
+                        className="w-3.5 h-3.5 rounded border-slate-500 accent-indigo-400 cursor-pointer shrink-0"
+                        aria-label={`Select ${c.course}`}
+                      />
+                      <button
+                        type="button"
+                        onClick={() => toggleFolderOpen(c.course)}
+                        className="flex items-center gap-1.5 min-w-0 flex-1 text-left"
+                        title={`Open ${c.course} folder`}
+                      >
+                        <FolderOpen className={`w-3.5 h-3.5 shrink-0 ${isOpen ? "text-indigo-200" : ""}`} />
+                        <span className="truncate">{c.course}</span>
+                        {isOpen ? <ChevronDown className="w-3 h-3 shrink-0 opacity-80" /> : <ChevronUp className="w-3 h-3 shrink-0 rotate-90 opacity-60" />}
+                      </button>
+                    </div>
+                    <span className="text-[11px] opacity-80 shrink-0 pl-1">{c.document_count}</span>
+                  </div>
+                  {isOpen && courseNode && renderFolderChildren(courseNode)}
+                  {isOpen && !courseNode && (
+                    <div className="pl-6 py-1 text-[11px] text-slate-500">Empty folder</div>
+                  )}
+                </div>
+              );
+            })}
 
             <div className="pt-3 mt-2 border-t border-slate-800/80">
               <button type="button" onClick={() => setShowFiles((v) => !v)} className="w-full px-2 pb-1.5 text-[11px] font-semibold uppercase tracking-wider text-slate-400 flex items-center justify-between hover:text-slate-200">
@@ -495,6 +699,25 @@ export default function App() {
           </div>
 
           <div className="flex items-center gap-2">
+            <div className="flex items-center gap-1.5 bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5" title="Choose local Ollama model">
+              <Cpu className="w-3.5 h-3.5 text-violet-400" />
+              <select
+                aria-label="LLM Model"
+                value={selectedModel}
+                onChange={(e) => {
+                  const next = e.target.value;
+                  setSelectedModel(next);
+                  showToast("ok", `Switched active model to ${next}. Future answers will use ${next} only.`);
+                }}
+                className="bg-transparent text-xs font-medium text-slate-200 focus:outline-none cursor-pointer"
+              >
+                {modelOptions.map((m) => (
+                  <option key={m.name} value={m.name} className="bg-slate-900 text-slate-100">
+                    {m.name}{m.installed ? "" : " (not pulled)"}
+                  </option>
+                ))}
+              </select>
+            </div>
             <div className="flex items-center gap-1.5 bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5">
               <Globe className="w-3.5 h-3.5 text-indigo-400" />
               <select aria-label="Response language" value={language} onChange={(e) => setLanguage(e.target.value)} className="bg-transparent text-xs font-medium text-slate-200 focus:outline-none cursor-pointer">
@@ -539,7 +762,7 @@ export default function App() {
                 <div className="space-y-1.5">
                   <h2 className="text-2xl font-semibold tracking-tight">Ask anything about your courses</h2>
                   <p className="text-sm text-slate-400 max-w-lg mx-auto">
-                    Powered by local <span className="text-slate-200 font-medium">Ollama llama3.2</span>. Ask any course, policy, calculation, or general question in English, తెలుగు, हिन्दी, தமிழ், ಕನ್ನಡ, or Tenglish/Hinglish.
+                    Powered by local <span className="text-slate-200 font-medium">Ollama {selectedModel}</span>. Ask any course, policy, calculation, or general question in English, తెలుగు, हिन्दी, தமிழ், ಕನ್ನಡ, or Tenglish/Hinglish.
                   </p>
                 </div>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-left pt-2">
@@ -590,7 +813,7 @@ export default function App() {
                           </span>
                           {msg.promptText && (
                             <button type="button" onClick={() => void sendQuestion(msg.promptText!, true)} className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700">
-                              <RotateCcw className="w-3 h-3" /> Re-ask llama3.2 fresh
+                              <RotateCcw className="w-3 h-3" /> Re-ask {selectedModel} fresh
                             </button>
                           )}
                         </div>
@@ -598,7 +821,7 @@ export default function App() {
 
                       {msg.data?.retrieval_only_mode && (
                         <div className="rounded-lg border border-amber-700/50 bg-amber-950/40 px-3 py-1.5 text-xs text-amber-200 flex items-center gap-1.5">
-                          <AlertTriangle className="w-3.5 h-3.5 shrink-0" /> Showing direct excerpt (Ollama llama3.2 unreachable or budget capped).
+                          <AlertTriangle className="w-3.5 h-3.5 shrink-0" /> Showing direct excerpt (Ollama {selectedModel} unreachable or budget capped).
                         </div>
                       )}
 
@@ -688,10 +911,10 @@ export default function App() {
                     {thinkingElapsed < 3
                       ? "1/3 Reading your entire question..."
                       : thinkingElapsed < (activePromptNonEn ? 25 : 14)
-                        ? `2/3 Understanding & analyzing ${scopeLabel}...`
+                        ? `2/3 Understanding & analyzing ${scopeLabel} with ${selectedModel}...`
                         : activePromptNonEn
-                          ? "3/3 Deep-verifying facts & polishing multilingual response..."
-                          : "3/3 Verifying accuracy & completeness..."}
+                          ? `3/3 Polishing multilingual response with ${selectedModel}...`
+                          : `3/3 Finalizing answer with ${selectedModel}...`}
                   </span>
                   <span className="font-mono text-[11px] text-indigo-300">{thinkingElapsed.toFixed(1)}s</span>
                 </div>

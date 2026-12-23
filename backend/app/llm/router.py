@@ -176,11 +176,6 @@ def translate_query_with_tokens(
         return heuristic_norm, 0, 0, 0.0
 
 
-def translate_query_to_english_search(query: str, language: str, llm_client: Any | None = None) -> str:
-    norm_q, _, _, _ = translate_query_with_tokens(query, language, llm_client=llm_client)
-    return norm_q
-
-
 def detect_suggested_tool(query: str) -> tuple[str | None, dict[str, Any] | None]:
     for rx, name in ((_ATTENDANCE_RE, "check_attendance_eligibility"), (_CGPA_RE, "calculate_cgpa_target"), (_EXAM_RE, "get_exam_schedule")):
         if rx.search(query):

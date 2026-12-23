@@ -188,14 +188,22 @@ class HybridRetriever:
         status: str | None = "active",
         doc_id: str | None = None,
         course: str | None = None,
+        courses: list[str] | None = None,
     ) -> RetrievalResult:
-        detected = detect_course_from_query(query, self.available_courses())
-        if detected and not doc_id:
-            effective_course = detected
-        elif detected and doc_id and course and detected.lower() != course.lower():
-            effective_course, doc_id = detected, None
+        explicit_courses = [c.strip() for c in (courses or []) if c and c.strip()]
+        if explicit_courses:
+            allowed_lower = {c.lower() for c in explicit_courses}
+            effective_course = explicit_courses[0] if len(explicit_courses) == 1 else None
+            detected = None
         else:
-            effective_course = course
+            allowed_lower = set()
+            detected = detect_course_from_query(query, self.available_courses())
+            if detected and not doc_id:
+                effective_course = detected
+            elif detected and doc_id and course and detected.lower() != course.lower():
+                effective_course, doc_id = detected, None
+            else:
+                effective_course = course
 
         filtered = [
             c for c in self._in_memory_chunks
@@ -203,7 +211,11 @@ class HybridRetriever:
             and (not regulation_year or c.regulation_year == regulation_year)
             and (not batch or c.batch == batch)
             and (not doc_id or c.doc_id == doc_id)
-            and (not effective_course or c.course.lower() == effective_course.lower())
+            and (
+                (c.course.lower() in allowed_lower)
+                if allowed_lower
+                else (not effective_course or c.course.lower() == effective_course.lower())
+            )
         ]
 
         if is_exhaustive_folder_query(query) and not doc_id and filtered:

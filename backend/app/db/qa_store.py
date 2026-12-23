@@ -169,7 +169,12 @@ class MongoQAStore:
         return doc
 
     def find_similar(
-        self, query: str, language: str, course: str | None = None, doc_id: str | None = None
+        self,
+        query: str,
+        language: str,
+        course: str | None = None,
+        doc_id: str | None = None,
+        llm_model: str | None = None,
     ) -> tuple[dict[str, Any], float] | None:
         candidates: list[dict[str, Any]] = []
         if self._collection is not None:
@@ -177,6 +182,8 @@ class MongoQAStore:
                 flt: dict[str, Any] = {"abstained": False, "retrieval_only_mode": False, "rating": {"$ne": -1}}
                 if language and language != "auto":
                     flt["language"] = language
+                if llm_model:
+                    flt["llm_model"] = llm_model
                 if doc_id:
                     flt["doc_id"] = doc_id
                 elif course:
@@ -191,6 +198,7 @@ class MongoQAStore:
                 and not i.get("retrieval_only_mode")
                 and i.get("rating") != -1
                 and (not language or language == "auto" or i.get("language") == language)
+                and (not llm_model or i.get("llm_model") == llm_model)
                 and (not doc_id or i.get("doc_id") == doc_id)
                 and (doc_id or not course or i.get("course") == course)
             ]

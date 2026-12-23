@@ -18,6 +18,8 @@ from pydantic import BaseModel, Field
 
 from app.config import get_settings
 
+NUM_CTX = int(os.getenv("OLLAMA_NUM_CTX", "16384"))
+
 MODEL_PRICING_PER_1M: dict[str, tuple[float, float]] = {
     "gemini-2.0-flash": (0.10, 0.40),
     "gemini-1.5-flash": (0.075, 0.30),
@@ -50,7 +52,7 @@ class LLMResponse(BaseModel):
 
 
 def estimate_cost_usd(model: str, prompt_tokens: int, completion_tokens: int, provider: str = "") -> float:
-    if provider.lower() == "ollama" or model.startswith(("llama3.2", "ollama/", "qwen2.5")):
+    if provider.lower() == "ollama" or model.startswith(("llama3.2", "ollama/", "qwen2.5", "qwen3", "qwen")):
         return 0.0
     in_rate, out_rate = MODEL_PRICING_PER_1M.get(model.split("/")[-1], (0.15, 0.60))
     return round((prompt_tokens * in_rate + completion_tokens * out_rate) / 1_000_000, 8)
@@ -264,9 +266,17 @@ class UnifiedLLMClient:
             if response_format is not None:
                 kwargs["response_format"] = response_format
             if provider == "ollama":
-                kwargs["extra_body"] = {"keep_alive": "30m", "options": {"num_ctx": 4096}}
+                extra: dict[str, Any] = {
+                    "keep_alive": "30m",
+                    "options": {"num_ctx": NUM_CTX, "num_predict": max_tokens},
+                }
+                if model.lower().startswith("qwen3"):
+                    kwargs["reasoning_effort"] = "none"
+                    extra["think"] = False
+                kwargs["extra_body"] = extra
             resp = self._build_sdk_client(provider).chat.completions.create(**kwargs)
-            content = (resp.choices[0].message.content or "") if resp.choices else ""
+            msg = resp.choices[0].message if resp.choices else None
+            content = (getattr(msg, "content", None) or "") if msg is not None else ""
             if getattr(resp, "usage", None) is not None:
                 prompt_tokens = int(getattr(resp.usage, "prompt_tokens", 0) or 0)
                 completion_tokens = int(getattr(resp.usage, "completion_tokens", 0) or 0)
