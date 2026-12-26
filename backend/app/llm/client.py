@@ -19,18 +19,29 @@ from pydantic import BaseModel, Field
 from app.config import get_settings
 
 NUM_CTX = int(os.getenv("OLLAMA_NUM_CTX", "16384"))
+OLLAMA_NUM_THREAD = int(os.getenv("OLLAMA_NUM_THREAD", str(max(1, (os.cpu_count() or 4)))))
+OLLAMA_NUM_BATCH = int(os.getenv("OLLAMA_NUM_BATCH", "512"))
 
 MODEL_PRICING_PER_1M: dict[str, tuple[float, float]] = {
+    "gemini-helium": (0.10, 0.40),
+    "gemini-4-hydrogen": (0.15, 0.60),
+    "gemini-flash-latest": (0.10, 0.40),
     "gemini-2.0-flash": (0.10, 0.40),
+    "gemini-2.0-flash-001": (0.10, 0.40),
+    "gemini-2.5-flash": (0.15, 0.60),
     "gemini-1.5-flash": (0.075, 0.30),
     "gpt-4o-mini": (0.15, 0.60),
     "gpt-4o": (2.50, 10.00),
     "llama-3.3-70b-versatile": (0.59, 0.79),
+    "llama-3.3-70b-instruct:free": (0.0, 0.0),
+    "glm-5.3:free": (0.0, 0.0),
+    "nemotron-3.5-lightning:free": (0.0, 0.0),
 }
 
 _PROVIDER_URLS = {
     "gemini": "https://generativelanguage.googleapis.com/v1beta/openai/",
     "groq": "https://api.groq.com/openai/v1",
+    "openrouter": "https://openrouter.ai/api/v1",
 }
 
 
@@ -88,12 +99,17 @@ def check_ollama_status(ollama_base_url: str, target_model: str) -> dict[str, An
         return {"connected": False, "model_ready": False, "models": []}
 
 
-def warm_ollama_model_background(ollama_base_url: str, model: str, keep_alive: str = "30m") -> None:
+def warm_ollama_model_background(ollama_base_url: str, model: str, keep_alive: str = "60m") -> None:
     root = _ollama_root(ollama_base_url)
 
     def _warmup() -> None:
         try:
-            body = json.dumps({"model": model, "prompt": "", "keep_alive": keep_alive}).encode("utf-8")
+            body = json.dumps({
+                "model": model,
+                "prompt": "",
+                "keep_alive": keep_alive,
+                "options": {"num_ctx": NUM_CTX, "num_thread": OLLAMA_NUM_THREAD, "num_batch": OLLAMA_NUM_BATCH},
+            }).encode("utf-8")
             req = urllib.request.Request(
                 f"{root}/api/generate", data=body, headers={"Content-Type": "application/json"}, method="POST"
             )
@@ -206,6 +222,53 @@ class UnifiedLLMClient:
             db_name=self.settings.mongodb_db,
         )
         self._sdk_clients: dict[str, OpenAI] = {}
+        self._genai_client: Any = None
+
+    def _build_genai_client(self) -> Any:
+        if self._genai_client is not None:
+            return self._genai_client
+        api_key = self.settings.gemini_api_key or os.getenv("GEMINI_API_KEY", "")
+        if not api_key:
+            raise RuntimeError("GEMINI_API_KEY is not configured.")
+        try:
+            from google import genai
+        except ImportError as exc:
+            raise RuntimeError("google-genai is not installed. Run: uv pip install google-genai") from exc
+        self._genai_client = genai.Client(api_key=api_key)
+        return self._genai_client
+
+    @staticmethod
+    def _format_messages_for_interaction(messages: list[dict[str, str]]) -> str:
+        parts: list[str] = []
+        for msg in messages:
+            role = (msg.get("role") or "user").strip().upper()
+            text = (msg.get("content") or "").strip()
+            if text:
+                parts.append(f"{role}:\n{text}")
+        return "\n\n".join(parts)
+
+    def _generate_gemini_interaction(
+        self,
+        messages: list[dict[str, str]],
+        model: str,
+        thinking_level: str | None = None,
+    ) -> tuple[str, int, int]:
+        prompt_text = self._format_messages_for_interaction(messages)
+        level = (thinking_level or self.settings.gemini_thinking_level or "low").strip() or "low"
+        interaction = self._build_genai_client().interactions.create(
+            model=model,
+            input=prompt_text,
+            generation_config={"thinking_level": level},
+        )
+        content = str(getattr(interaction, "output_text", None) or "")
+        usage = getattr(interaction, "usage", None)
+        prompt_tokens = int(getattr(usage, "input_tokens", 0) or getattr(usage, "prompt_tokens", 0) or 0) if usage is not None else 0
+        completion_tokens = int(getattr(usage, "output_tokens", 0) or getattr(usage, "completion_tokens", 0) or 0) if usage is not None else 0
+        if prompt_tokens == 0 and messages:
+            prompt_tokens = max(1, sum(len(m.get("content", "")) for m in messages) // 4)
+        if completion_tokens == 0 and content:
+            completion_tokens = max(1, len(content) // 4)
+        return content, prompt_tokens, completion_tokens
 
     def _build_sdk_client(self, provider: str) -> OpenAI:
         prov = provider.lower().strip()
@@ -228,6 +291,7 @@ class UnifiedLLMClient:
             "gemini": self.settings.gemini_api_key,
             "groq": self.settings.groq_api_key,
             "openai": self.settings.openai_api_key,
+            "openrouter": self.settings.openrouter_api_key,
         }
         if prov not in key_map:
             raise ValueError(f"Unsupported LLM provider: {provider}")
@@ -256,35 +320,52 @@ class UnifiedLLMClient:
         prompt_tokens = completion_tokens = 0
 
         try:
-            kwargs: dict[str, Any] = {
-                "model": model,
-                "messages": messages,
-                "temperature": temperature,
-                "top_p": top_p,
-                "max_tokens": max_tokens,
-            }
-            if response_format is not None:
-                kwargs["response_format"] = response_format
-            if provider == "ollama":
-                extra: dict[str, Any] = {
-                    "keep_alive": "30m",
-                    "options": {"num_ctx": NUM_CTX, "num_predict": max_tokens},
+            use_interactions = provider == "gemini" and (
+                "helium" in model.lower()
+                or os.getenv("GEMINI_USE_INTERACTIONS_API", "false").lower() == "true"
+            )
+            if use_interactions:
+                content, prompt_tokens, completion_tokens = self._generate_gemini_interaction(messages, model=model)
+            else:
+                kwargs: dict[str, Any] = {
+                    "model": model,
+                    "messages": messages,
+                    "temperature": temperature,
+                    "top_p": top_p,
+                    "max_tokens": max_tokens,
                 }
-                if model.lower().startswith("qwen3"):
-                    kwargs["reasoning_effort"] = "none"
-                    extra["think"] = False
-                kwargs["extra_body"] = extra
-            resp = self._build_sdk_client(provider).chat.completions.create(**kwargs)
-            msg = resp.choices[0].message if resp.choices else None
-            content = (getattr(msg, "content", None) or "") if msg is not None else ""
-            if getattr(resp, "usage", None) is not None:
-                prompt_tokens = int(getattr(resp.usage, "prompt_tokens", 0) or 0)
-                completion_tokens = int(getattr(resp.usage, "completion_tokens", 0) or 0)
-            # Fallback character-based token estimate only if an endpoint omits usage metadata
-            if prompt_tokens == 0 and messages:
-                prompt_tokens = max(1, sum(len(m.get("content", "")) for m in messages) // 4)
-            if completion_tokens == 0 and content:
-                completion_tokens = max(1, len(content) // 4)
+                if response_format is not None:
+                    kwargs["response_format"] = response_format
+                if provider == "ollama":
+                    extra: dict[str, Any] = {
+                        "keep_alive": "60m",
+                        "options": {
+                            "num_ctx": NUM_CTX,
+                            "num_predict": max_tokens,
+                            "num_thread": OLLAMA_NUM_THREAD,
+                            "num_batch": OLLAMA_NUM_BATCH,
+                        },
+                    }
+                    if model.lower().startswith("qwen3"):
+                        kwargs["reasoning_effort"] = "none"
+                        extra["think"] = False
+                    kwargs["extra_body"] = extra
+                elif provider == "openrouter" and any(
+                    k in model.lower() for k in ("nemotron", "glm-5", "r1", "qwen3")
+                ):
+                    # Keep reasoning brief so free OpenRouter thinking models return fast final text
+                    kwargs["extra_body"] = {"reasoning": {"effort": "low"}}
+                resp = self._build_sdk_client(provider).chat.completions.create(**kwargs)
+                msg = resp.choices[0].message if resp.choices else None
+                content = (getattr(msg, "content", None) or "") if msg is not None else ""
+                if getattr(resp, "usage", None) is not None:
+                    prompt_tokens = int(getattr(resp.usage, "prompt_tokens", 0) or 0)
+                    completion_tokens = int(getattr(resp.usage, "completion_tokens", 0) or 0)
+                # Fallback character-based token estimate only if an endpoint omits usage metadata
+                if prompt_tokens == 0 and messages:
+                    prompt_tokens = max(1, sum(len(m.get("content", "")) for m in messages) // 4)
+                if completion_tokens == 0 and content:
+                    completion_tokens = max(1, len(content) // 4)
         except Exception as exc:
             if os.getenv("ALLOW_OFFLINE_LLM_FALLBACK", "false").lower() != "true":
                 raise RuntimeError(f"LLM call failed for {provider}/{model}: {exc}") from exc

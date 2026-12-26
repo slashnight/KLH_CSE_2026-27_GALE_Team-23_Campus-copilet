@@ -6,13 +6,15 @@ Never bypasses authentication or CAPTCHAs on login-gated portals like newerp.klu
 
 from __future__ import annotations
 
+import ipaddress
 import re
+import socket
 import time
 import urllib.request
 from datetime import date, datetime
 from html.parser import HTMLParser
 from typing import Any
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
 
 from pydantic import BaseModel, Field
 
@@ -114,7 +116,7 @@ def extract_mcp_filters(query: str) -> dict[str, Any]:
 class _ReadableHTMLParser(HTMLParser):
     """Lightweight HTML -> clean text + link extractor (skips script/style/noscript)."""
 
-    _SKIP_TAGS = {"script", "style", "noscript", "svg", "iframe"}
+    _SKIP_TAGS = {"script", "style", "noscript", "svg", "iframe", "nav", "header", "footer"}
     _BLOCK_TAGS = {"p", "div", "li", "br", "tr", "h1", "h2", "h3", "h4", "h5", "h6", "section", "article"}
 
     def __init__(self) -> None:
@@ -527,7 +529,125 @@ def _fetch_klu_erp_portal(arguments: dict[str, Any]) -> MCPToolResult:
         )
 
 
+def _is_safe_public_url(url: str) -> bool:
+    """Allow only public http(s) URLs (block localhost, loopback, link-local, and private IP ranges)."""
+    try:
+        parsed = urlparse(url.strip())
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+            return False
+        host = parsed.hostname.lower().strip("[]")
+        if host in {"localhost", "127.0.0.1", "0.0.0.0", "::1"} or host.endswith(".local"):
+            return False
+        try:
+            ip = ipaddress.ip_address(host)
+            return ip.is_global
+        except ValueError:
+            # Resolve hostname safely to block DNS rebinding to private IPs
+            try:
+                addr = socket.getaddrinfo(host, None)[0][4][0]
+                return ipaddress.ip_address(addr).is_global
+            except Exception:
+                return True
+    except Exception:
+        return False
+
+
+def _fetch_custom_url(arguments: dict[str, Any]) -> MCPToolResult:
+    """Fetch and smart-filter ANY user-provided public URL strictly to the question's requirements."""
+    url = str(arguments.get("url", "")).strip()
+    query = str(arguments.get("query", "")).strip()
+    extracted = extract_mcp_filters(query) if query else {}
+    applied = {k: v for k, v in extracted.items() if v}
+
+    if not url:
+        return MCPToolResult(
+            tool_name="fetch_custom_url",
+            source_name="Custom URL",
+            source_url="",
+            ok=False,
+            content="No URL provided.",
+            error="Missing URL",
+        )
+    if get_settings().app_env == "test":
+        if not url.startswith(("http://", "https://")) or "127.0.0.1" in url or "localhost" in url:
+            return MCPToolResult(
+                tool_name="fetch_custom_url",
+                source_name="Custom URL",
+                source_url=url,
+                ok=False,
+                filters_applied=applied,
+                content="Blocked non-public URL for safety.",
+                error="Unsafe URL",
+            )
+        return MCPToolResult(
+            tool_name="fetch_custom_url",
+            source_name=urlparse(url).netloc or "Custom URL",
+            source_url=url,
+            filters_applied=applied,
+            content=f"Custom URL connector ready for {url} (filters={applied or 'none'}; live fetch skipped in test mode).",
+            links=[{"label": url, "href": url}],
+        )
+    if not _is_safe_public_url(url):
+        return MCPToolResult(
+            tool_name="fetch_custom_url",
+            source_name="Custom URL",
+            source_url=url,
+            ok=False,
+            filters_applied=applied,
+            content="Only public http/https website URLs are allowed (local/private addresses are blocked).",
+            error="Unsafe URL",
+        )
+    try:
+        cache_key = f"custom::{url.lower()}"
+        text, links, cached = _get_cached_page(cache_key, url)
+        snippet = _filter_relevant_lines(text, query, max_chars=1400)
+        kws = set(extracted.get("keywords") or [])
+        filtered_links = [
+            lnk for lnk in links
+            if any(kw in (lnk["label"] + " " + lnk["href"]).lower() for kw in kws)
+        ][:8] if kws else links[:6]
+        links_text = "\n".join(f"- {lnk['label']}: {lnk['href']}" for lnk in filtered_links[:6])
+        filter_banner = f"Applied Filters: {applied}\n" if applied else ""
+        combined = f"{filter_banner}Filtered Excerpts from {url}:\n{snippet}"
+        if links_text:
+            combined += f"\n\nMatching Links:\n{links_text}"
+        return MCPToolResult(
+            tool_name="fetch_custom_url",
+            source_name=urlparse(url).netloc or "Custom URL",
+            source_url=url,
+            cached=cached,
+            filters_applied=applied,
+            content=combined[:1900],
+            links=filtered_links,
+        )
+    except Exception as exc:
+        return MCPToolResult(
+            tool_name="fetch_custom_url",
+            source_name=urlparse(url).netloc or "Custom URL",
+            source_url=url,
+            ok=False,
+            filters_applied=applied,
+            content=f"Could not fetch {url} ({exc}).",
+            error=str(exc),
+        )
+
+
 MCP_TOOL_DEFINITIONS: dict[str, dict[str, Any]] = {
+    "fetch_custom_url": {
+        "name": "fetch_custom_url",
+        "description": "Fetches and smart-filters ANY public http/https URL provided by the student to extract only lines and links matching the question.",
+        "source_url": "https://*",
+        "requires_auth": False,
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "url": {"type": "string", "description": "Public http/https URL to inspect."},
+                "query": {"type": "string", "description": "Student question used to filter only relevant information."},
+            },
+            "required": ["url"],
+        },
+        "handler": _fetch_custom_url,
+    },
     "fetch_academic_calendars": {
         "name": "fetch_academic_calendars",
         "description": "Fetches live KLH academic calendar pages and PDF links across years from klh.edu.in.",
@@ -606,9 +726,35 @@ def call_mcp_tool(tool_name: str, arguments: dict[str, Any] | None = None) -> MC
     return tool["handler"](arguments or {})
 
 
+_URL_IN_QUERY_RE = re.compile(r"https?://[^\s<>'\"\])]+", re.I)
+
+
 def detect_mcp_tool(query: str) -> tuple[str | None, dict[str, Any]]:
-    """Detect whether a student question should consult a live campus MCP connector and attach extracted filters."""
+    """Detect whether a student question should consult a live campus MCP connector or a user-provided URL."""
     filters = extract_mcp_filters(query)
+    url_m = _URL_IN_QUERY_RE.search(query)
+    if url_m:
+        url = url_m.group(0).rstrip(".,;:!?")
+        low_url = url.lower()
+        if "klh.edu.in/academic-calendars" in low_url:
+            return "fetch_academic_calendars", {
+                "query": query,
+                "year": filters.get("year", ""),
+                "semester": filters.get("semester", ""),
+                "program": filters.get("program", ""),
+            }
+        if "acmklh.com/events" in low_url:
+            return "fetch_campus_events", {
+                "query": query,
+                "event_type": filters.get("event_type", []),
+                "timeframe": filters.get("timeframe", ""),
+                "year": filters.get("year", ""),
+            }
+        if "newerp.kluniversity.in" in low_url:
+            topics = filters.get("topics") or ["general"]
+            return "fetch_klu_erp_portal", {"topic": ", ".join(topics), "topics": topics}
+        return "fetch_custom_url", {"url": url, "query": query}
+
     if _CALENDAR_RE.search(query):
         return "fetch_academic_calendars", {
             "query": query,

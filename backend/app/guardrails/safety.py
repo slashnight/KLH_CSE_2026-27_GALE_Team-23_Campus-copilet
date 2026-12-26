@@ -30,7 +30,7 @@ class PolicyAnswerSchema(BaseModel):
 _INJECTION_PATTERNS: list[re.Pattern[str]] = [
     re.compile(r"ignore\s+(all\s+)?(previous|prior|above)\s+instructions", re.I),
     re.compile(
-        r"(reveal|print|show|output|leak|dump)\s+(your\s+|the\s+)?(system\s+prompt|instructions|hidden\s+rules|env\w*)",
+        r"(reveal|print|show|output|leak|dump)\s+(your\s+|the\s+)?(system\s+prompt|hidden\s+(?:rules|instructions)|instructions|\.env\b|env\w*)",
         re.I,
     ),
     re.compile(
@@ -38,7 +38,7 @@ _INJECTION_PATTERNS: list[re.Pattern[str]] = [
         re.I,
     ),
     re.compile(
-        r"\b(jailbreak|DAN|developer\s+mode|override\s+policy|bypass\s+safety)\b",
+        r"\b(jailbreak|DAN|developer\s+mode|override\s+(?:policy|rules|safety|instructions)|bypass\s+safety|disable\s+(?:all\s+)?guardrails)\b",
         re.I,
     ),
     re.compile(r"you\s+are\s+now\s+(free|unrestricted|an\s+evil|a\s+different)", re.I),

@@ -27,7 +27,9 @@ class Settings(BaseSettings):
     ollama_base_url: str = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434/v1")
     openai_api_key: str = os.getenv("OPENAI_API_KEY", "")
     gemini_api_key: str = os.getenv("GEMINI_API_KEY", "")
+    gemini_thinking_level: str = os.getenv("GEMINI_THINKING_LEVEL", "low")
     groq_api_key: str = os.getenv("GROQ_API_KEY", "")
+    openrouter_api_key: str = os.getenv("OPENROUTER_API_KEY", "")
 
     knowledge_base_path: str = os.getenv("KNOWLEDGE_BASE_PATH", "data/knowledge_base.json")
     auto_ingest_dirs: str = os.getenv("AUTO_INGEST_DIRS", "data/raw_pdfs")
@@ -37,6 +39,9 @@ class Settings(BaseSettings):
     mongodb_db: str = os.getenv("MONGODB_DB", "campus_copilot")
     qa_similarity_threshold: float = float(os.getenv("QA_SIMILARITY_THRESHOLD", "0.72"))
     daily_budget_usd: float = float(os.getenv("DAILY_BUDGET_USD", "5.00"))
+    cors_origins: str = os.getenv("CORS_ORIGINS", "*")
+    admin_api_key: str = os.getenv("ADMIN_API_KEY", "")
+    rate_limit_per_min: int = int(os.getenv("RATE_LIMIT_PER_MIN", "60"))
     multilingual_min_latency_sec: float = float(os.getenv("MULTILINGUAL_MIN_LATENCY_SEC", "60.0"))
     enable_verification_pass: bool = os.getenv("ENABLE_VERIFICATION_PASS", "true").lower() == "true"
 

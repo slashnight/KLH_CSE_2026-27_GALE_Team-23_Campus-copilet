@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import {
   Activity, AlertTriangle, BookOpen, Calculator, CheckCircle2, ChevronDown, ChevronUp, Cpu, Database, FileText,
-  FolderOpen, FolderPlus, Globe, GraduationCap, History, Loader2, Menu, RefreshCw,
+  FolderOpen, FolderPlus, Globe, GraduationCap, History, Loader2, Menu, MessageSquare, RefreshCw,
   RotateCcw, Send, ShieldAlert, Sparkles, ThumbsDown, ThumbsUp, Trash2, Upload, Wifi, WifiOff, X,
 } from "lucide-react";
 
@@ -112,6 +112,7 @@ export default function App() {
   const [courses, setCourses] = useState<CourseSummary[]>([]);
   const [selectedCourses, setSelectedCourses] = useState<string[]>([]);
   const [skipRag, setSkipRag] = useState(false);
+  const [normalChat, setNormalChat] = useState(false);
   const [expandedFolders, setExpandedFolders] = useState<Record<string, boolean>>({});
   const [allDocuments, setAllDocuments] = useState<IndexedDocument[]>([]);
   const [documents, setDocuments] = useState<IndexedDocument[]>([]);
@@ -138,6 +139,7 @@ export default function App() {
   function toggleCourseSelection(courseName: string) {
     setSelectedDocId(null);
     setSkipRag(false);
+    setNormalChat(false);
     setSelectedCourses((prev) =>
       prev.includes(courseName) ? prev.filter((c) => c !== courseName) : [...prev, courseName]
     );
@@ -149,11 +151,20 @@ export default function App() {
 
   function selectAllCoursesMode() {
     setSkipRag(false);
+    setNormalChat(false);
     setSelectedCourses([]);
     setSelectedDocId(null);
   }
 
   function selectNoneMode() {
+    setSkipRag(true);
+    setNormalChat(false);
+    setSelectedCourses([]);
+    setSelectedDocId(null);
+  }
+
+  function selectNormalChatMode() {
+    setNormalChat(true);
     setSkipRag(true);
     setSelectedCourses([]);
     setSelectedDocId(null);
@@ -323,7 +334,7 @@ export default function App() {
       const res = await fetch(`${API_BASE}/api/v1/chat`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ query: trimmed, language, model: selectedModel || undefined, course: selectedCourse, courses: selectedCourses, skip_rag: skipRag, doc_id: selectedDocId, bypass_cache: bypassCache, history }),
+        body: JSON.stringify({ query: trimmed, language, model: selectedModel || undefined, course: selectedCourse, courses: selectedCourses, skip_rag: skipRag, normal_chat: normalChat, doc_id: selectedDocId, bypass_cache: bypassCache, history }),
       });
       if (!res.ok) throw new Error(`Backend error (${res.status}): ${await res.text()}`);
       const data: ChatResponse = await res.json();
@@ -365,13 +376,15 @@ export default function App() {
   const folderTree = buildFolderTree(allDocuments);
   const scopeLabel = activeDoc
     ? activeDoc.doc_title
-    : skipRag
-      ? "Links / Web Only"
-      : selectedCourses.length === 1
-        ? selectedCourses[0]
-        : selectedCourses.length > 1
-          ? `${selectedCourses.length} Selected Courses`
-          : "All Courses (Auto-Detect)";
+    : normalChat
+      ? "Normal Chat (Personal AI)"
+      : skipRag
+        ? "Links / Web Only"
+        : selectedCourses.length === 1
+          ? selectedCourses[0]
+          : selectedCourses.length > 1
+            ? `${selectedCourses.length} Selected Courses`
+            : "All Courses (Auto-Detect)";
 
   function renderFolderChildren(node: FolderTreeNode, depth = 1): React.ReactNode {
     const subFolders = Array.from(node.folders.values()).sort((a, b) => a.name.localeCompare(b.name));
@@ -580,16 +593,29 @@ export default function App() {
               <span className="text-[11px] opacity-80">{health?.indexed_documents ?? allDocuments.length}</span>
             </label>
 
-            <label className={`w-full flex items-center justify-between px-3 py-1.5 rounded-xl text-xs font-medium transition cursor-pointer ${skipRag ? "bg-emerald-600/80 text-white shadow-sm ring-1 ring-emerald-400/50" : "text-slate-300 hover:bg-slate-800"}`}>
+            <label className={`w-full flex items-center justify-between px-3 py-1.5 rounded-xl text-xs font-medium transition cursor-pointer ${skipRag && !normalChat ? "bg-emerald-600/80 text-white shadow-sm ring-1 ring-emerald-400/50" : "text-slate-300 hover:bg-slate-800"}`}>
               <span className="flex items-center gap-2 truncate">
                 <input
                   type="checkbox"
-                  checked={skipRag}
-                  onChange={() => (skipRag ? selectAllCoursesMode() : selectNoneMode())}
+                  checked={skipRag && !normalChat}
+                  onChange={() => (skipRag && !normalChat ? selectAllCoursesMode() : selectNoneMode())}
                   className="w-3.5 h-3.5 rounded border-slate-500 accent-emerald-400 cursor-pointer shrink-0"
                   aria-label="None (Links and Web only)"
                 />
                 <Globe className="w-3.5 h-3.5 shrink-0" /> None (Links / Web)
+              </span>
+            </label>
+
+            <label className={`w-full flex items-center justify-between px-3 py-1.5 rounded-xl text-xs font-medium transition cursor-pointer ${normalChat ? "bg-sky-600/85 text-white shadow-sm ring-1 ring-sky-400/50" : "text-slate-300 hover:bg-slate-800"}`}>
+              <span className="flex items-center gap-2 truncate">
+                <input
+                  type="checkbox"
+                  checked={normalChat}
+                  onChange={() => (normalChat ? selectAllCoursesMode() : selectNormalChatMode())}
+                  className="w-3.5 h-3.5 rounded border-slate-500 accent-sky-400 cursor-pointer shrink-0"
+                  aria-label="Normal Chat (Personal AI without folders)"
+                />
+                <MessageSquare className="w-3.5 h-3.5 shrink-0" /> Normal Chat
               </span>
             </label>
 
@@ -707,7 +733,12 @@ export default function App() {
                 onChange={(e) => {
                   const next = e.target.value;
                   setSelectedModel(next);
-                  showToast("ok", `Switched active model to ${next}. Future answers will use ${next} only.`);
+                  void fetch(`${API_BASE}/api/v1/models/warm`, {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ model: next }),
+                  }).catch(() => {});
+                  showToast("ok", `Switched active model to ${next} (pre-warming in background).`);
                 }}
                 className="bg-transparent text-xs font-medium text-slate-200 focus:outline-none cursor-pointer"
               >

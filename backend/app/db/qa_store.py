@@ -135,6 +135,7 @@ class MongoQAStore:
             "tool_name": record.get("tool_name"),
             "tool_result": record.get("tool_result"),
             "llm_model": record.get("llm_model", "ollama/llama3.2:latest"),
+            "prompt_profile": record.get("prompt_profile"),
             "prompt_tokens": int(record.get("prompt_tokens", 0)),
             "completion_tokens": int(record.get("completion_tokens", 0)),
             "total_tokens": int(record.get("total_tokens", 0)),

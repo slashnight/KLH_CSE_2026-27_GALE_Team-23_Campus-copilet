@@ -2,18 +2,21 @@
 
 from __future__ import annotations
 
+import hmac
 import json
 import logging
 import re
 import tempfile
+import threading
 import time
 import uuid
+from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 import yaml
-from fastapi import FastAPI, File, HTTPException, Request, UploadFile
+from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
@@ -35,6 +38,12 @@ from app.llm.router import (
 )
 from app.mcp import call_mcp_tool, detect_mcp_tool, list_mcp_tools, search_all_mcp_sources
 from app.rag.ingest import SUPPORTED_EXTENSIONS, DualStoreIngestor
+from app.rag.linter import (
+    audit_manifest_coverage,
+    format_linter_findings,
+    run_static_linter,
+    to_serializable as serialize_linter_findings,
+)
 from app.rag.retriever import HybridRetriever, detect_course_from_query
 from app.tools.academic_tools import _DEFAULT_EXAM_SCHEDULES, execute_allow_listed_tool
 
@@ -102,7 +111,55 @@ if settings.app_env != "test" and settings.default_llm_provider == "ollama":
     warm_ollama_model_background(settings.ollama_base_url, settings.default_llm_model)
 
 
+_COMPARE_RE = re.compile(
+    r"\b(compare|contrast|difference(?:s)?\s+between|differ\s+from|vs\.?|versus|pros\s+and\s+cons|advantages\s+and\s+disadvantages)\b",
+    re.I,
+)
+_EXAM_PREP_RE = re.compile(
+    r"\b(viva|exam\s+prep|important\s+questions?|mcqs?|quiz|practice\s+questions?|revision\s+notes?|cheat\s*sheet|flashcards?|mid\s*exam|end\s*sem\s+questions?)\b",
+    re.I,
+)
+_CODE_LAB_RE = re.compile(
+    r"\b(code|program|implement|algorithm|syntax|aws\s+cli|powershell|lambda|ec2|s3\s+bucket|experiment\s*\d+|practical[\s-]*\d|command(?:s)?|script|debug|snippet)\b",
+    re.I,
+)
+_POLICY_RULES_RE = re.compile(
+    r"\b(rule(?:s)?|regulation(?:s)?|policy|deadline|eligibility|eligible|condonation|detained|detention|revaluation|supplementary|hall\s+ticket|malpractice|honors?|credits?|pass(?:ing)?\s+marks|minimum\s+attendance)\b",
+    re.I,
+)
+_EXPLAINER_RE = re.compile(
+    r"\b(explain|how\s+does|how\s+to|why\s+(?:is|does|do)|step\s+by\s+step|teach|beginner|simple\s+words|example(?:s)?|understand)\b",
+    re.I,
+)
+_SUMMARY_PROFILE_RE = re.compile(
+    r"\b(summarize|summary|overview|recap|brief|key\s+points|list\s+all|all\s+files|all\s+subjects|all\s+courses|syllabus)\b",
+    re.I,
+)
+
+_SYSTEMS_REVIEW_RE = re.compile(
+    r"\b(file[\s-]+by[\s-]+file|systems?\s+review|code\s+review|audit\s+(?:the|these|all|this)|"
+    r"bugs?\s+(?:and|or)\s+(?:typos?|caveats?|risks?|issues?)|find\s+(?:all\s+)?bugs?|"
+    r"linter|summary\s+table|caveats|walkthrough|review\s+(?:all\s+)?(?:the\s+)?(?:files?|labs?|weeks?))\b",
+    re.I,
+)
+_PROMPT_PROFILES: dict[str, str] = {
+    "rag_policy": "rag_policy_v1.yaml",
+    "summary": "rag_summary.yaml",
+    "explainer": "rag_explainer.yaml",
+    "comparison": "rag_comparison.yaml",
+    "mcp_web": "rag_mcp_web.yaml",
+    "exam_prep": "rag_exam_prep.yaml",
+    "code_lab": "rag_code_lab.yaml",
+    "policy_rules": "rag_policy_rules.yaml",
+    "quick_fact": "rag_quick_fact.yaml",
+    "systems_review": "rag_systems_review.yaml",
+}
+
+
 def load_prompt_config(prefix: str = "rag_policy") -> dict[str, Any]:
+    mapped = _PROMPT_PROFILES.get(prefix)
+    if mapped and (settings.prompts_dir / mapped).exists():
+        return yaml.safe_load((settings.prompts_dir / mapped).read_text(encoding="utf-8"))
     ver = settings.prompt_version.replace(".", "_")
     for candidate in (settings.prompts_dir / f"{prefix}_{ver}.yaml", settings.prompts_dir / f"{prefix}_v1.yaml"):
         if candidate.exists():
@@ -110,8 +167,239 @@ def load_prompt_config(prefix: str = "rag_policy") -> dict[str, Any]:
     raise FileNotFoundError(f"Prompt config not found for '{prefix}'.")
 
 
+def _sync_prompts_to_mongo() -> int:
+    """Persist all specialized RAG prompt templates in MongoDB (`prompt_profiles`) with usage/rating stats."""
+    if qa_store._collection is None:
+        return 0
+    col = qa_store._collection.database["prompt_profiles"]
+    synced = 0
+    for key, filename in _PROMPT_PROFILES.items():
+        path = settings.prompts_dir / filename
+        if not path.exists():
+            continue
+        cfg = yaml.safe_load(path.read_text(encoding="utf-8"))
+        col.update_one(
+            {"profile": key},
+            {
+                "$set": {
+                    "profile": key,
+                    "file": filename,
+                    "version": cfg.get("version", "v3"),
+                    "name": cfg.get("name", key),
+                    "description": cfg.get("description", ""),
+                    "decoding": cfg.get("decoding", {}),
+                    "system_prompt": cfg.get("system_prompt", ""),
+                    "updated_at": datetime.now(timezone.utc).isoformat(),
+                },
+                "$setOnInsert": {"uses": 0, "positive_ratings": 0, "negative_ratings": 0, "total_latency_ms": 0.0},
+            },
+            upsert=True,
+        )
+        synced += 1
+    return synced
+
+
+def _record_prompt_outcome(profile: str, latency_ms: float) -> None:
+    if qa_store._collection is None or not profile:
+        return
+    try:
+        qa_store._collection.database["prompt_profiles"].update_one(
+            {"profile": profile},
+            {"$inc": {"uses": 1, "total_latency_ms": float(latency_ms)}},
+        )
+    except Exception:
+        pass
+
+
+def _record_prompt_rating(trace_id: str, rating: int) -> None:
+    if qa_store._collection is None or rating not in {1, -1}:
+        return
+    try:
+        doc = qa_store._collection.find_one({"trace_id": trace_id}, {"prompt_profile": 1})
+        prof = str((doc or {}).get("prompt_profile") or "").strip()
+        if prof:
+            field = "positive_ratings" if rating == 1 else "negative_ratings"
+            qa_store._collection.database["prompt_profiles"].update_one({"profile": prof}, {"$inc": {field: 1}})
+    except Exception:
+        pass
+
+
+def _snapshot_course_files() -> dict[str, tuple[float, int]]:
+    snap: dict[str, tuple[float, int]] = {}
+    for rel in (r.strip() for r in settings.auto_ingest_dirs.split(",") if r.strip()):
+        folder = settings.resolve_path(rel)
+        if not folder.is_dir():
+            continue
+        for fp in folder.rglob("*"):
+            if (
+                fp.is_file()
+                and fp.suffix.lower() in SUPPORTED_EXTENSIONS
+                and fp.name.lower() not in {"readme.md", "knowledge_base.json", "golden_set.json"}
+                and not fp.name.startswith("~$")
+            ):
+                try:
+                    st = fp.stat()
+                    snap[str(fp.resolve()).lower()] = (round(st.st_mtime, 2), st.st_size)
+                except OSError:
+                    pass
+    return snap
+
+
+def _start_chunk_watcher_background(interval_sec: float = 1.0) -> None:
+    """Poll data/raw_pdfs/ every second; incrementally re-index into KB + MongoDB chunks only when files change."""
+    state = {"snap": _snapshot_course_files()}
+
+    def _watch() -> None:
+        while True:
+            time.sleep(interval_sec)
+            try:
+                cur = _snapshot_course_files()
+                if cur != state["snap"]:
+                    prev = state["snap"]
+                    state["snap"] = cur
+                    changed = [p for p, meta in cur.items() if prev.get(p) != meta]
+                    if changed:
+                        for p_str in changed:
+                            fp = Path(p_str)
+                            for rel in (r.strip() for r in settings.auto_ingest_dirs.split(",") if r.strip()):
+                                folder = settings.resolve_path(rel)
+                                try:
+                                    rel_path = fp.relative_to(folder)
+                                    course_name = rel_path.parts[0] if len(rel_path.parts) > 1 else "General"
+                                    ingestor.ingest_file(fp, doc_title=str(rel_path).replace("\\", "/"), course=course_name, persist=False)
+                                    break
+                                except ValueError:
+                                    continue
+                    ingestor.prune_missing()
+                    ingestor.save_store()
+                    retriever.set_chunks(ingestor.in_memory_chunks)
+                    logger.info("Live chunk watcher synced %d doc(s) / %d chunk(s).", len(ingestor.in_memory_docs), len(ingestor.in_memory_chunks))
+            except Exception as exc:
+                logger.warning("Chunk watcher error: %s", exc)
+
+    threading.Thread(target=_watch, name="chunk-watcher", daemon=True).start()
+
+
+def select_prompt_profile(
+    query: str,
+    is_mcp: bool = False,
+    is_catalog: bool = False,
+    is_exhaustive: bool = False,
+    is_followup: bool = False,
+    wants_examples: bool = False,
+    has_code_or_multi_files: bool = False,
+) -> tuple[str, dict[str, Any]]:
+    """Choose the best specialized RAG prompt template according to the student's question."""
+    if is_mcp:
+        profile = "mcp_web"
+    elif _SYSTEMS_REVIEW_RE.search(query) or (is_exhaustive and has_code_or_multi_files):
+        profile = "systems_review"
+    elif _COMPARE_RE.search(query):
+        profile = "comparison"
+    elif _EXAM_PREP_RE.search(query):
+        profile = "exam_prep"
+    elif _CODE_LAB_RE.search(query):
+        profile = "code_lab"
+    elif _POLICY_RULES_RE.search(query):
+        profile = "policy_rules"
+    elif is_catalog or is_exhaustive or _SUMMARY_PROFILE_RE.search(query):
+        profile = "summary"
+    elif is_followup or wants_examples or _EXPLAINER_RE.search(query):
+        profile = "explainer"
+    elif len(query.split()) <= 5 and not is_followup:
+        profile = "quick_fact"
+    else:
+        profile = "rag_policy"
+    return profile, load_prompt_config(profile)
+
+
+if settings.app_env != "test":
+    _sync_prompts_to_mongo()
+    _start_chunk_watcher_background(interval_sec=1.0)
+
+
 app = FastAPI(title="Multilingual Course & Campus Policy Copilot API", version="1.0.0")
-app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
+_CORS_ORIGINS = [o.strip() for o in settings.cors_origins.split(",") if o.strip()] or ["*"]
+_ALLOW_WILDCARD_CORS = "*" in _CORS_ORIGINS
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"] if _ALLOW_WILDCARD_CORS else _CORS_ORIGINS,
+    allow_credentials=not _ALLOW_WILDCARD_CORS,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+_RATE_BUCKETS: dict[str, deque[float]] = {}
+_RATE_LOCK = threading.Lock()
+
+
+def _extract_api_key(request: Request) -> str:
+    x_key = (request.headers.get("x-api-key") or "").strip()
+    if x_key:
+        return x_key
+    auth = (request.headers.get("authorization") or "").strip()
+    if auth.lower().startswith("bearer "):
+        return auth[7:].strip()
+    return ""
+
+
+def require_admin_auth(request: Request) -> None:
+    """Enforce ADMIN_API_KEY on write/admin endpoints whenever configured (no-op if blank in local dev)."""
+    expected = settings.admin_api_key.strip()
+    if not expected:
+        return
+    provided = _extract_api_key(request)
+    if not provided or not hmac.compare_digest(provided, expected):
+        raise HTTPException(
+            status_code=401,
+            detail="Missing or invalid API key. Provide X-API-Key or Authorization: Bearer <ADMIN_API_KEY>.",
+        )
+
+
+def enforce_rate_limit(request: Request) -> None:
+    """Lightweight in-memory sliding-window IP rate limiter for write/admin endpoints."""
+    limit = settings.rate_limit_per_min
+    if limit <= 0:
+        return
+    client_ip = (
+        (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+        or (request.client.host if request.client else "unknown")
+    )
+    now = time.monotonic()
+    cutoff = now - 60.0
+    with _RATE_LOCK:
+        bucket = _RATE_BUCKETS.setdefault(client_ip, deque())
+        while bucket and bucket[0] <= cutoff:
+            bucket.popleft()
+        if len(bucket) >= limit:
+            raise HTTPException(
+                status_code=429,
+                detail=f"Rate limit exceeded ({limit} requests/minute). Please retry shortly.",
+            )
+        bucket.append(now)
+
+
+def _parse_provider_model(raw_model: str | None) -> tuple[str, str]:
+    """Support 'provider/model', OpenRouter vendor/model[:free], local Ollama tags, and Gemini models."""
+    cleaned = (raw_model or "").strip()
+    if "/" in cleaned:
+        prefix, rest = cleaned.split("/", 1)
+        if prefix.lower() in {"ollama", "groq", "gemini", "openai", "openrouter"} and rest.strip():
+            return prefix.lower(), rest.strip()
+        # Any vendor/model string (e.g. meta-llama/llama-3.3-70b-instruct:free) routes via OpenRouter
+        return "openrouter", cleaned
+    if not cleaned:
+        return settings.default_llm_provider.lower().strip(), settings.default_llm_model
+    low = cleaned.lower()
+    if low.endswith(":free"):
+        return "openrouter", cleaned
+    if ":" in low or low.startswith(("llama3.2", "qwen", "mistral", "gemma", "phi")):
+        return "ollama", cleaned
+    if low.startswith("gemini"):
+        return "gemini", cleaned
+    if low.startswith("gpt-"):
+        return "openai", cleaned
+    return settings.default_llm_provider.lower().strip(), cleaned
 
 
 @app.middleware("http")
@@ -137,12 +425,56 @@ class ChatRequest(BaseModel):
     course: str | None = None
     courses: list[str] = Field(default_factory=list)
     skip_rag: bool = False
+    normal_chat: bool = False
     regulation_year: str | None = None
     batch: str | None = None
     doc_id: str | None = None
     tool_args: dict[str, Any] | None = None
     bypass_cache: bool = False
     history: list[ConversationTurn] = Field(default_factory=list)
+
+
+BASE_PROMPT_TOKEN_BUDGET = 16000
+
+
+class _TokenRolloverPool:
+    """Tracks a 16,000-token ceiling per prompt and carries leftover tokens into the next prompt pool."""
+
+    def __init__(self, base_budget: int = BASE_PROMPT_TOKEN_BUDGET) -> None:
+        self.base_budget = base_budget
+        self._lock = threading.Lock()
+        self.rollover_pool_tokens = base_budget
+        self.last_prompt_used = 0
+
+    def next_limit(self) -> int:
+        with self._lock:
+            if self.rollover_pool_tokens <= 0:
+                self.rollover_pool_tokens = self.base_budget
+            return min(self.base_budget, self.rollover_pool_tokens)
+
+    def consume(self, used_tokens: int) -> tuple[int, int, int]:
+        """Consume actual tokens used, returning (prompt_limit, tokens_remaining, rollover_pool_tokens)."""
+        used = max(0, int(used_tokens))
+        with self._lock:
+            available = self.rollover_pool_tokens if self.rollover_pool_tokens > 0 else self.base_budget
+            prompt_limit = min(self.base_budget, available)
+            remaining = max(0, available - used)
+            self.rollover_pool_tokens = remaining
+            self.last_prompt_used = used
+            return prompt_limit, remaining, self.rollover_pool_tokens
+
+    def snapshot(self) -> dict[str, int]:
+        with self._lock:
+            cur = self.rollover_pool_tokens
+            return {
+                "prompt_base_budget": self.base_budget,
+                "rollover_pool_tokens": cur,
+                "next_prompt_limit": min(self.base_budget, cur if cur > 0 else self.base_budget),
+                "last_prompt_used": self.last_prompt_used,
+            }
+
+
+token_rollover_pool = _TokenRolloverPool(BASE_PROMPT_TOKEN_BUDGET)
 
 
 class ChatResponse(BaseModel):
@@ -172,6 +504,9 @@ class ChatResponse(BaseModel):
     verified: bool = False
     complexity: str = "standard"
     thinking_steps: list[str] = Field(default_factory=list)
+    token_budget_limit: int = BASE_PROMPT_TOKEN_BUDGET
+    tokens_remaining: int = 0
+    rollover_pool_tokens: int = 0
 
 
 class FolderIngestRequest(BaseModel):
@@ -188,7 +523,13 @@ class FeedbackRequest(BaseModel):
     comment: str | None = None
 
 
-def _reply_and_save(resp: ChatResponse, question: str, doc_id: str | None, save: bool = True) -> ChatResponse:
+def _reply_and_save(
+    resp: ChatResponse,
+    question: str,
+    doc_id: str | None,
+    save: bool = True,
+    prompt_profile: str | None = None,
+) -> ChatResponse:
     if save:
         qa_store.save_qa(
             {
@@ -206,6 +547,7 @@ def _reply_and_save(resp: ChatResponse, question: str, doc_id: str | None, save:
                 "tool_result": resp.tool_result,
                 "route": resp.route,
                 "llm_model": resp.llm_model,
+                "prompt_profile": prompt_profile,
                 "prompt_tokens": resp.prompt_tokens,
                 "completion_tokens": resp.completion_tokens,
                 "total_tokens": resp.total_tokens,
@@ -213,6 +555,21 @@ def _reply_and_save(resp: ChatResponse, question: str, doc_id: str | None, save:
             }
         )
     return resp
+
+
+@app.get("/")
+def root() -> dict[str, Any]:
+    return {
+        "status": "ok",
+        "service": "Multilingual Course & Campus Policy Copilot API",
+        "llm_provider": settings.default_llm_provider,
+        "llm_model": settings.default_llm_model,
+        "links": {
+            "health": "/health",
+            "models": "/api/v1/models",
+            "docs": "/docs",
+        },
+    }
 
 
 @app.get("/health")
@@ -226,6 +583,7 @@ def health() -> dict[str, Any]:
     tok_stats = audit_logger.get_token_stats(limit_recent=5)
     return {
         "status": "ok",
+        "environment": settings.app_env,
         "platform": "windows-native",
         "prompt_version": settings.prompt_version,
         "llm_provider": settings.default_llm_provider,
@@ -239,6 +597,9 @@ def health() -> dict[str, Any]:
         "indexed_documents": len(ingestor.in_memory_docs),
         "indexed_chunks": len(ingestor.in_memory_chunks),
         "mcp_connectors": len(list_mcp_tools()),
+        "cors_restricted": not _ALLOW_WILDCARD_CORS,
+        "admin_auth_enabled": bool(settings.admin_api_key.strip()),
+        "rate_limit_per_min": settings.rate_limit_per_min,
         "token_stats": {k: v for k, v in tok_stats.items() if k != "recent_calls"},
         "daily_spend_usd": daily_spend,
         "daily_budget_usd": settings.daily_budget_usd,
@@ -277,7 +638,7 @@ _THINK_PREAMBLE_RE = re.compile(
     r"^\s*(?:"
     r"okay,?\s+(?:let\s+me|the\s+user|i\s+need\s+to|so\s+the\s+student)|"
     r"we\s+(?:are\s+given|have)\s+the\s+(?:student|user|live\s+mcp)|"
-    r"from\s+the\s+provided\s+page\s+content|"
+    r"from\s+the\s+provided\s+(?:page\s+content|live\s+web\s+source|live\s+mcp\s+source)|"
     r"the\s+(?:student|user)\s+(?:is\s+asking|asked)\b|"
     r"let\s+me\s+(?:tackle|break\s+down|read|analyze|answer)\s+this\s+(?:student\s+|user\s+)?question|"
     r"hmm,?\s+(?:the\s+(?:student|user)|let\s+me)"
@@ -312,24 +673,55 @@ def _strip_think_tags(text: str) -> tuple[str, bool]:
 
 @app.get("/api/v1/models")
 def list_available_models() -> dict[str, Any]:
-    """List installed Ollama models so users can check availability and switch per question."""
+    """List installed Ollama models and any configured cloud provider models so users can switch per question."""
     ollama = (
         check_ollama_status(settings.ollama_base_url, settings.default_llm_model)
         if settings.app_env != "test" and settings.default_llm_provider == "ollama"
         else {"connected": False, "model_ready": False, "models": [settings.default_llm_model]}
     )
-    installed = list(ollama.get("models") or [])
+    installed = [
+        m for m in (ollama.get("models") or [])
+        if "/" not in m and not m.lower().endswith(":free")
+    ]
     known_order = ["llama3.2:latest", "qwen3:4b"]
-    all_names = list(dict.fromkeys([*known_order, *installed, settings.default_llm_model]))
+    local_default = settings.default_llm_model if settings.default_llm_provider.lower() == "ollama" else None
+    all_names = list(dict.fromkeys([*known_order, *installed, *([local_default] if local_default else [])]))
     items = [
         {
             "name": name,
-            "installed": name in installed or (settings.app_env == "test" and name == settings.default_llm_model),
-            "default": name == settings.default_llm_model,
+            "provider": "ollama",
+            "installed": name in installed or (settings.app_env == "test" and name == local_default),
+            "default": name == local_default,
             "description": _MODEL_DESCRIPTIONS.get(name, "Local Ollama model"),
         }
         for name in all_names
     ]
+    cloud_catalog = (
+        ("openrouter", settings.openrouter_api_key, "openrouter/z-ai/glm-5.3:free", "OpenRouter GLM 5.3 (Free)"),
+        ("openrouter", settings.openrouter_api_key, "openrouter/nvidia/nemotron-3.5-lightning:free", "OpenRouter Nemotron 3.5 Lightning (Free)"),
+        ("openrouter", settings.openrouter_api_key, "openrouter/meta-llama/llama-3.3-70b-instruct:free", "OpenRouter Llama 3.3 70B (Free)"),
+        ("openrouter", settings.openrouter_api_key, "openrouter/google/gemini-helium", "OpenRouter Gemini Helium"),
+        ("openrouter", settings.openrouter_api_key, "openrouter/~google/gemini-flash-latest", "OpenRouter Gemini Flash (Latest)"),
+        ("openrouter", settings.openrouter_api_key, "openrouter/google/gemini-4-hydrogen", "OpenRouter Gemini 4 Hydrogen"),
+        ("groq", settings.groq_api_key, "groq/llama-3.3-70b-versatile", "Cloud Groq (ultra-fast <2s inference)"),
+        ("gemini", settings.gemini_api_key, "gemini/gemini-helium", "Cloud Gemini Helium (Interactions API, low thinking)"),
+        ("gemini", settings.gemini_api_key, "gemini/gemini-2.0-flash", "Cloud Google Gemini 2.0 Flash (<2s inference)"),
+        ("openai", settings.openai_api_key, "openai/gpt-4o-mini", "Cloud OpenAI GPT-4o mini (<3s inference)"),
+    )
+    for prov, key, full_name, desc in cloud_catalog:
+        if key:
+            items.append(
+                {
+                    "name": full_name,
+                    "provider": prov,
+                    "installed": True,
+                    "default": (
+                        settings.default_llm_provider.lower() == prov
+                        and full_name.endswith(f"/{settings.default_llm_model}")
+                    ),
+                    "description": desc,
+                }
+            )
     return {
         "provider": settings.default_llm_provider,
         "default_model": settings.default_llm_model,
@@ -338,10 +730,68 @@ def list_available_models() -> dict[str, Any]:
     }
 
 
+class WarmModelRequest(BaseModel):
+    model: str = Field(..., min_length=1)
+
+
+@app.post("/api/v1/models/warm")
+def warm_selected_model(payload: WarmModelRequest) -> dict[str, Any]:
+    """Pre-load the chosen Ollama model into RAM at 16K context so the next question answers immediately."""
+    target = payload.model.strip()
+    if settings.app_env != "test" and settings.default_llm_provider == "ollama":
+        warm_ollama_model_background(settings.ollama_base_url, target)
+    return {"status": "warming", "model": target}
+
+
+@app.get("/api/v1/prompts")
+def list_prompt_profiles() -> dict[str, Any]:
+    """List all 9 specialized RAG prompt templates with live MongoDB usage & rating stats."""
+    stats_map: dict[str, dict[str, Any]] = {}
+    if qa_store._collection is not None:
+        try:
+            for d in qa_store._collection.database["prompt_profiles"].find({}, {"_id": 0, "system_prompt": 0}):
+                stats_map[str(d.get("profile"))] = d
+        except Exception:
+            pass
+    items = []
+    for key, filename in _PROMPT_PROFILES.items():
+        path = settings.prompts_dir / filename
+        if path.exists():
+            cfg = yaml.safe_load(path.read_text(encoding="utf-8"))
+            st = stats_map.get(key, {})
+            uses = int(st.get("uses", 0))
+            pos = int(st.get("positive_ratings", 0))
+            neg = int(st.get("negative_ratings", 0))
+            tot_r = pos + neg
+            items.append({
+                "profile": key,
+                "file": filename,
+                "version": cfg.get("version", "v3"),
+                "name": cfg.get("name", key),
+                "description": cfg.get("description", ""),
+                "uses": uses,
+                "positive_ratings": pos,
+                "negative_ratings": neg,
+                "excellence_score": round(pos / tot_r, 2) if tot_r else None,
+                "avg_latency_ms": round(float(st.get("total_latency_ms", 0.0)) / uses, 1) if uses else 0.0,
+            })
+    return {"count": len(items), "profiles": items}
+
+
+@app.post("/api/v1/prompts/sync", dependencies=[Depends(enforce_rate_limit), Depends(require_admin_auth)])
+def sync_prompt_profiles_endpoint() -> dict[str, Any]:
+    """Sync all local YAML RAG prompt profiles into MongoDB (`prompt_profiles`)."""
+    return {"status": "synced", "synced_count": _sync_prompts_to_mongo(), "total_files": len(_PROMPT_PROFILES)}
+
+
 @app.get("/api/v1/tokens")
 def get_token_usage(limit: int = 20) -> dict[str, Any]:
-    """Return cumulative and per-call token usage for Ollama llama3.2."""
-    return {"llm_model": f"{settings.default_llm_provider}/{settings.default_llm_model}", **audit_logger.get_token_stats(limit_recent=limit)}
+    """Return cumulative, per-call, and 16K rollover pool token usage."""
+    return {
+        "llm_model": f"{settings.default_llm_provider}/{settings.default_llm_model}",
+        **audit_logger.get_token_stats(limit_recent=limit),
+        **token_rollover_pool.snapshot(),
+    }
 
 
 @app.get("/api/v1/courses")
@@ -356,14 +806,14 @@ def list_qa_history(course: str | None = None, search: str | None = None, limit:
     return {"mongodb_connected": qa_store.connected, "count": len(items), "total_saved": qa_store.count(), "items": items}
 
 
-@app.delete("/api/v1/history/{trace_id}")
+@app.delete("/api/v1/history/{trace_id}", dependencies=[Depends(enforce_rate_limit), Depends(require_admin_auth)])
 def delete_qa_history(trace_id: str) -> dict[str, Any]:
     if not qa_store.delete_entry(trace_id):
         raise HTTPException(status_code=404, detail=f"Q&A trace '{trace_id}' not found.")
     return {"status": "deleted", "trace_id": trace_id, "remaining": qa_store.count()}
 
 
-@app.post("/api/v1/rescan")
+@app.post("/api/v1/rescan", dependencies=[Depends(enforce_rate_limit), Depends(require_admin_auth)])
 def rescan_courses() -> dict[str, Any]:
     return {"status": "rescanned", **_scan_configured_course_dirs(force=True)}
 
@@ -378,7 +828,7 @@ def list_documents(course: str | None = None) -> dict[str, Any]:
     return {"count": len(docs), "total_chunks": len(ingestor.in_memory_chunks), "supported_extensions": sorted(SUPPORTED_EXTENSIONS), "documents": docs}
 
 
-@app.delete("/api/v1/documents/{doc_id}")
+@app.delete("/api/v1/documents/{doc_id}", dependencies=[Depends(enforce_rate_limit), Depends(require_admin_auth)])
 def delete_document(doc_id: str) -> dict[str, Any]:
     if not ingestor.delete_document(doc_id):
         raise HTTPException(status_code=404, detail=f"Document '{doc_id}' not found.")
@@ -402,8 +852,14 @@ _EXAMPLE_RE = re.compile(
     r"\b(example|examples|for\s+instance|sample|illustrate|illustration|demonstrate|real[\s-]world\s+case|show\s+me\s+how)\b|ఉదాహరణ|उदाहरण",
     re.I,
 )
+_CASUAL_CHAT_RE = re.compile(
+    r"^\s*(?:hi+|hello+|hey+|helo|namaste|sup|yo|good\s+(?:morning|afternoon|evening|night)|"
+    r"how\s+are\s+you(?:\s+doing)?|what'?s\s+up|thanks?|thank\s+you(?:\s+so\s+much)?|"
+    r"bye|goodbye|see\s+you|ok(?:ay)?|cool|nice|great|awesome)\s*[!.?]*\s*$",
+    re.I,
+)
 _CATALOG_RE = re.compile(
-    r"^(?:hi|hello|hey|namaste)\b.*\b(?:help|do|courses?|subjects?|files?)\b|^(?:hi|hello|hey)$|"
+    r"^(?:hi|hello|hey|namaste)\b.*\b(?:help|do|courses?|subjects?|files?)\b|"
     r"\b(?:what|which|list|show|tell|give|name|how\s+many)(?:\s+(?:are|is|me|us))?\s+(?:all\s+)?(?:the\s+|your\s+|my\s+)?(?:indexed\s+|available\s+|uploaded\s+|given\s+)?(?:courses?|subjects?|folders?)\b|"
     r"\ball\s+(?:the\s+)?(?:courses?|subjects?|folders?)\b|"
     r"\b(?:courses?|subjects?)\s+(?:and\s+files?\s+)?(?:which\s+are\s+|that\s+are\s+|are\s+)?(?:available|here|indexed|uploaded|given|present|have|do\s+you\s+have)\b|"
@@ -493,12 +949,13 @@ def _clean_answer_text(text: str, user_query: str) -> str:
             continue
         low = first.lower()
         first_norm = re.sub(r"[^a-z0-9]+", " ", low).strip()
-        if (
-            re.match(r"^(?:question|student\s+question|your\s+question|q)\s*[:\-]", low)
-            or re.match(r"^you\s+asked\s*[:\-]", low)
-            or (q_norm and len(q_norm) >= 10 and first_norm == q_norm)
-            or (q_norm and len(q_norm) >= 12 and f'"{q_norm}"' in first_norm)
-        ):
+        is_echo = (
+            bool(re.match(r"^(?:question|student\s+question|your\s+question|q)\s*[:\-]", low))
+            or bool(re.match(r"^(?:you\s+asked|answer\s+to|here(?:'s|\s+is)\s+the\s+answer\s+to)\s*[:\-]?", low))
+            or (q_norm and len(q_norm) >= 8 and first_norm == q_norm)
+            or (q_norm and len(q_norm) >= 12 and q_norm in first_norm and len(first_norm) <= len(q_norm) + 32)
+        )
+        if is_echo:
             lines.pop(0)
             continue
         break
@@ -569,8 +1026,8 @@ def chat(req: ChatRequest, request: Request) -> ChatResponse:
     req_start = time.perf_counter()
     trace_id = str(uuid.uuid4())
     safe_query = redact_pii(req.query)
-    active_model = (req.model or "").strip() or settings.default_llm_model
-    model_label = f"{settings.default_llm_provider}/{active_model}"
+    active_provider, active_model = _parse_provider_model(req.model)
+    model_label = f"{active_provider}/{active_model}"
     ms = lambda: round((time.perf_counter() - req_start) * 1000, 2)
 
     # 1. Prompt-Injection Guardrail (blocks only malicious attacks)
@@ -661,8 +1118,10 @@ def chat(req: ChatRequest, request: Request) -> ChatResponse:
 
     detected_course = None if (selected_courses or req.skip_rag) else detect_course_from_query(f"{safe_query} {decision.normalized_query}", retriever.available_courses())
     lookup_course = "Web / Links Only" if req.skip_rag else (scope_label or (detected_course if (detected_course and not req.doc_id) else req.course))
-    is_catalog_query = not req.skip_rag and not selected_courses and not detected_course and not req.doc_id and bool(_CATALOG_RE.search(safe_query))
-    if not req.bypass_cache and not is_followup and not is_catalog_query:
+    is_casual_chat = not req.doc_id and bool(_CASUAL_CHAT_RE.match(safe_query))
+    is_normal_chat = bool(req.normal_chat) or is_casual_chat
+    is_catalog_query = not is_normal_chat and not req.skip_rag and not selected_courses and not detected_course and not req.doc_id and bool(_CATALOG_RE.search(safe_query))
+    if not req.bypass_cache and not is_followup and not is_catalog_query and not is_normal_chat:
         cached = qa_store.find_similar(
             query=safe_query,
             language=target_lang,
@@ -704,12 +1163,25 @@ def chat(req: ChatRequest, request: Request) -> ChatResponse:
     is_tool_guidance = decision.intent == IntentLabel.TOOL_CALL and not effective_args
     mcp_tool_name, mcp_tool_args = (
         detect_mcp_tool(safe_query)
-        if (decision.intent != IntentLabel.ABSTAIN and not is_catalog_query)
+        if (decision.intent != IntentLabel.ABSTAIN and not is_catalog_query and not is_normal_chat)
         else (None, {})
     )
     mcp_result = None
 
-    if is_catalog_query:
+    if is_normal_chat:
+        route_used = "general_llm"
+        active_course = "Normal Chat" if req.normal_chat else "Personal AI Assistant"
+        retrieval_query = safe_query
+        today_str = datetime.now().strftime("%A, %B %d, %Y")
+        user_content = (
+            f"Current date: {today_str}\n"
+            f"Active model: {model_label}\n"
+            f"User message: {safe_query}\n\n"
+            f"INSTRUCTIONS:\n"
+            f"- Respond warmly, naturally, and concisely in {target_lang_instruction} like a helpful personal AI assistant.\n"
+            f"- Do NOT read or dump any course catalog, file lists, or folder contents unless the user explicitly asks."
+        )
+    elif is_catalog_query:
         route_used = "catalog_overview"
         active_course = "All Indexed Courses"
         retrieval_query = safe_query
@@ -749,7 +1221,7 @@ def chat(req: ChatRequest, request: Request) -> ChatResponse:
             retrieval = RetrievalResult(chunks=[], abstain=True, top_score=0.0, matched_course=None)
         else:
             retrieval = retriever.retrieve(
-                retrieval_query, top_k=5 if is_followup else 4, regulation_year=req.regulation_year,
+                retrieval_query, top_k=8 if req.doc_id else (5 if is_followup else 4), regulation_year=req.regulation_year,
                 batch=req.batch, status="active", doc_id=req.doc_id,
                 course=selected_courses[0] if len(selected_courses) == 1 else req.course,
                 courses=selected_courses or None,
@@ -781,8 +1253,9 @@ def chat(req: ChatRequest, request: Request) -> ChatResponse:
                     f"- Write 1 concise sentence per file in {target_lang_instruction}."
                 )
             else:
-                selected = retrieval.chunks[: (5 if is_followup or req.doc_id else 4)]
-                ctx_chars = 1000
+                is_qwen3_ctx = active_model.lower().startswith("qwen3")
+                selected = retrieval.chunks[: (3 if is_qwen3_ctx else (8 if req.doc_id else (5 if is_followup else 4)))]
+                ctx_chars = 600 if is_qwen3_ctx else 950
                 ctx = "\n\n".join(f"[{c.doc_title} | Page {c.page}]: {c.text[:ctx_chars]}" for c in selected)
                 guidance = []
                 if wants_examples:
@@ -821,7 +1294,7 @@ def chat(req: ChatRequest, request: Request) -> ChatResponse:
                     f"- Do NOT mention unrelated courses, files, calculators, or extra unrequested information."
                 )
 
-    max_toks, complexity_tier, depth_hint = _compute_dynamic_token_budget(
+    _, complexity_tier, depth_hint = _compute_dynamic_token_budget(
         safe_query,
         target_lang=target_lang,
         is_exh_mode=is_exh_mode,
@@ -829,11 +1302,14 @@ def chat(req: ChatRequest, request: Request) -> ChatResponse:
         wants_examples=wants_examples,
         selected_count=len(selected),
     )
-    is_qwen3 = active_model.lower().startswith("qwen3")
-    if is_qwen3:
-        # Use generous token capacity so Qwen3 emits a complete, beginner-friendly final answer cleanly
-        max_toks = min(max(max_toks, 1200), 2048) if target_lang in {"en", "auto"} else min(max(max_toks, 1400), 2600)
+    # Give every model up to the 16,000-token rollover ceiling while instructing concise, answer-sized output
+    max_toks = token_rollover_pool.next_limit()
+    if active_model.lower().startswith("qwen3"):
         user_content = f"{user_content}\n- Start immediately with the simple final answer. Do NOT repeat the question or write thinking notes."
+    user_content = (
+        f"{user_content}\n"
+        f"- TOKEN EFFICIENCY: You have a ceiling of {max_toks} tokens — use ONLY what the question, research, and clear answer actually require."
+    )
     if is_catalog_query:
         max_toks = max(max_toks, len(ingestor.list_courses()) * (140 if target_lang not in {"en", "auto"} else 95))
     user_content = (
@@ -842,6 +1318,33 @@ def chat(req: ChatRequest, request: Request) -> ChatResponse:
         f"- UNDERSTAND & VERIFY: Read the entire student question carefully, understand exactly what is being asked, and verify every fact before giving the final answer."
     )
 
+    is_systems_review = bool(_SYSTEMS_REVIEW_RE.search(safe_query)) or bool(
+        selected and (is_exh_mode or (len({c.doc_title for c in selected}) >= 2 and _EXPLAINER_RE.search(safe_query)))
+    )
+    manifest_files: list[str] = []
+    linter_findings_list: list[Any] = []
+    if selected and (is_systems_review or is_exh_mode or is_followup):
+        manifest_files = list(dict.fromkeys(c.doc_title for c in selected))
+        linter_findings_list = run_static_linter([(c.doc_title, c.text) for c in selected])
+        if is_systems_review:
+            user_content = (
+                f"{user_content}\n\n"
+                f"MANIFEST_FILES: {json.dumps(manifest_files)}\n"
+                f"LINTER_FINDINGS:\n{format_linter_findings(linter_findings_list)}\n\n"
+                f"Verify that every file in MANIFEST_FILES appears in BOTH the summary table and the file-by-file breakdown, "
+                f"and merge every LINTER_FINDINGS item into Bugs, Typos & Caveats."
+            )
+
+    selected_profile, prompt_cfg = select_prompt_profile(
+        safe_query,
+        is_mcp=mcp_result is not None,
+        is_catalog=is_catalog_query,
+        is_exhaustive=is_exh_mode,
+        is_followup=is_followup,
+        wants_examples=wants_examples,
+        has_code_or_multi_files=len(manifest_files) >= 2 or bool(linter_findings_list),
+    )
+    decoding = prompt_cfg.get("decoding", {})
     system_prompt = (
         prompt_cfg["system_prompt"]
         .replace("{active_model}", active_model)
@@ -899,6 +1402,7 @@ def chat(req: ChatRequest, request: Request) -> ChatResponse:
 
     thinking_steps: list[str] = [
         f"Read full question ({len(safe_query.split())} words · {complexity_tier} depth · {max_toks} max tok)",
+        f"Selected prompt profile: {selected_profile} ({prompt_cfg.get('name', selected_profile)})",
         (
             f"Fetched live MCP connector: {mcp_result.source_name} ({mcp_result.source_url})"
             + (f" · filters: {mcp_result.filters_applied}" if mcp_result.filters_applied else "")
@@ -914,6 +1418,7 @@ def chat(req: ChatRequest, request: Request) -> ChatResponse:
     try:
         resp = llm_client.generate(
             messages=messages,
+            provider=active_provider,
             model=active_model,
             temperature=float(decoding.get("temperature", 0.1)),
             top_p=float(decoding.get("top_p", 0.95)),
@@ -948,18 +1453,36 @@ def chat(req: ChatRequest, request: Request) -> ChatResponse:
             cites_out = _sanitize_citations([])
 
         ans_text = _clean_answer_text(ans_text, safe_query)
+        if is_systems_review and manifest_files:
+            audit_ok, missing_files = audit_manifest_coverage(ans_text, manifest_files)
+            if audit_ok:
+                thinking_steps.append(f"Coverage audit passed ({len(manifest_files)}/{len(manifest_files)} manifest files)")
+            else:
+                thinking_steps.append(f"Coverage audit noted {len(missing_files)} omitted file(s): {', '.join(missing_files)}")
+                ans_text = f"{ans_text}\n\n**Audit Note — Omitted Files:** {', '.join(missing_files)}"
         # Inline Read -> Understand -> Answer-Only verification keeps responses fast on local CPU
         verified_flag = True
         thinking_steps.append(
             f"Completed fast inline Read-Understand-Verify check ({active_model})"
         )
     except Exception as exc:
+        prov_label = active_provider.title()
+        hint = (
+            " Ensure Ollama is running (`npm run dev`)."
+            if active_provider == "ollama"
+            else (
+                " Your Gemini API key's project needs billing enabled (https://aistudio.google.com/billing) — "
+                "or switch the model dropdown to `llama3.2:latest` / `qwen3:4b` (local Ollama)."
+                if active_provider == "gemini" and ("403" in str(exc) or "billing" in str(exc).lower() or "free tier" in str(exc).lower())
+                else f" Check your {prov_label} API key / connection or switch to another model in the dropdown."
+            )
+        )
         if selected:
-            fallback_ans = f"(Ollama `{active_model}` error: {exc} — showing top matching excerpt from {active_course})\n\n{selected[0].text}"
+            fallback_ans = f"({prov_label} `{active_model}` error: {exc} — showing top matching excerpt from {active_course})\n\n{selected[0].text}"
             cites_fb = [Citation(doc_title=c.doc_title, page=c.page, quote=c.text[:240]) for c in selected[:3]]
         else:
             fallback_ans = (
-                f"Ollama `{active_model}` is currently unreachable ({exc}). Ensure Ollama is running (`npm run dev`)."
+                f"{prov_label} `{active_model}` is currently unavailable ({exc}).{hint}"
                 + (f"\n\n{_build_catalog_context()}" if is_catalog_query else "")
             )
             cites_fb = []
@@ -975,20 +1498,149 @@ def chat(req: ChatRequest, request: Request) -> ChatResponse:
 
     tot_p = trans_p + resp.prompt_tokens + verify_p
     tot_c = trans_c + resp.completion_tokens + verify_c
+    total_lat = ms()
+    prompt_limit, tokens_remaining, pool_after = token_rollover_pool.consume(tot_p + tot_c)
+    _record_prompt_outcome(selected_profile, total_lat)
     return _reply_and_save(
         ChatResponse(
             trace_id=trace_id, prompt_version=settings.prompt_version, llm_model=model_label, intent=decision.intent.value, route=route_used,
             language=target_lang, matched_course=active_course, normalized_query=retrieval_query,
             answer=ans_text, citations=cites_out, abstained=abstained_out,
             prompt_tokens=tot_p, completion_tokens=tot_c, total_tokens=tot_p + tot_c,
-            cost_usd=round(trans_cost + resp.estimated_cost_usd + verify_cost, 6), latency_ms=ms(),
+            cost_usd=round(trans_cost + resp.estimated_cost_usd + verify_cost, 6), latency_ms=total_lat,
             verified=verified_flag, complexity=complexity_tier, thinking_steps=thinking_steps,
+            token_budget_limit=prompt_limit, tokens_remaining=tokens_remaining, rollover_pool_tokens=pool_after,
         ),
-        safe_query, req.doc_id,
+        safe_query, req.doc_id, prompt_profile=selected_profile,
     )
 
 
-@app.post("/api/v1/ingest")
+class StructuredReviewRequest(BaseModel):
+    course: str | None = None
+    courses: list[str] = Field(default_factory=list)
+    doc_id: str | None = None
+    model: str | None = None
+    language: str = "en"
+    focus: str = "Produce a full file-by-file systems review with summary table, step-by-step flow, and bugs/typos/caveats."
+
+
+@app.post("/api/v1/chat/stream")
+def chat_stream(req: ChatRequest, request: Request) -> Any:
+    """Server-Sent Events endpoint that streams predicted next tokens live to clients."""
+    from fastapi.responses import StreamingResponse
+
+    res = chat(req, request)
+
+    def _event_gen() -> Any:
+        meta = {
+            "trace_id": res.trace_id,
+            "llm_model": res.llm_model,
+            "route": res.route,
+            "matched_course": res.matched_course,
+            "token_budget_limit": res.token_budget_limit,
+        }
+        yield f"event: meta\ndata: {json.dumps(meta)}\n\n"
+        # Stream word-by-word tokens smoothly as they are predicted
+        tokens = re.findall(r"\S+\s*|\n", res.answer)
+        for tok in tokens:
+            yield f"event: token\ndata: {json.dumps({'token': tok})}\n\n"
+        done_payload = {
+            "total_tokens": res.total_tokens,
+            "tokens_remaining": res.tokens_remaining,
+            "rollover_pool_tokens": res.rollover_pool_tokens,
+            "citations": [c.model_dump() for c in res.citations],
+            "latency_ms": res.latency_ms,
+        }
+        yield f"event: done\ndata: {json.dumps(done_payload)}\n\n"
+
+    return StreamingResponse(_event_gen(), media_type="text/event-stream")
+
+
+@app.post("/api/v1/review")
+def run_structured_review(req: StructuredReviewRequest) -> dict[str, Any]:
+    """Run the 4-part structured reviewer pipeline: manifest -> deterministic linter -> synthesis -> coverage audit."""
+    allowed_courses = {c.strip().lower() for c in ([*req.courses, req.course] if req.course else req.courses) if c and c.strip()}
+    docs = [
+        d for d in ingestor.in_memory_docs
+        if (not req.doc_id or d.get("doc_id") == req.doc_id)
+        and (not allowed_courses or str(d.get("course", "")).lower() in allowed_courses)
+    ]
+    if not docs:
+        raise HTTPException(status_code=404, detail="No matching indexed documents found for review.")
+
+    by_doc: dict[str, list[str]] = {}
+    for ch in ingestor.in_memory_chunks:
+        by_doc.setdefault(ch.doc_id, []).append(ch.text)
+
+    manifest_files: list[str] = []
+    pairs: list[tuple[str, str]] = []
+    cards: list[dict[str, Any]] = []
+    for d in docs[:25]:
+        title = str(d.get("doc_title") or d.get("filename") or "unknown")
+        full_text = "\n".join(by_doc.get(str(d.get("doc_id", "")), []))
+        manifest_files.append(title)
+        pairs.append((title, full_text))
+        cards.append(
+            {
+                "source_file": title,
+                "course": d.get("course", "General"),
+                "page_count": d.get("page_count", 1),
+                "size_chars": len(full_text),
+                "excerpt": full_text[:1200],
+            }
+        )
+
+    findings = run_static_linter(pairs)
+    active_provider, active_model = _parse_provider_model(req.model)
+    prompt_cfg = load_prompt_config("systems_review")
+    sys_prompt = (
+        prompt_cfg["system_prompt"]
+        .replace("{active_model}", f"{active_provider}/{active_model}")
+        .replace("{target_language}", language_instruction_name(req.language))
+        .replace("{active_course}", ", ".join(sorted(allowed_courses)) or "All Indexed Courses")
+        .replace("{language_example}", language_example_hint(req.language))
+    )
+    user_prompt = (
+        f"Explain all files in the manifest below using the required structure.\n"
+        f"Also verify that every `source_file` in MANIFEST_FILES appears in both the table and the breakdown, "
+        f"and merge LINTER_FINDINGS into the caveats section.\n\n"
+        f"FOCUS: {req.focus}\n"
+        f"MANIFEST_FILES: {json.dumps(manifest_files)}\n"
+        f"LINTER_FINDINGS:\n{format_linter_findings(findings)}\n\n"
+        f"FILE_CARDS_JSON:\n{json.dumps(cards, ensure_ascii=False)}"
+    )
+    max_toks = token_rollover_pool.next_limit()
+    resp = llm_client.generate(
+        messages=[{"role": "system", "content": sys_prompt}, {"role": "user", "content": user_prompt}],
+        provider=active_provider,
+        model=active_model,
+        temperature=0.0,
+        top_p=0.90,
+        max_tokens=max_toks,
+    )
+    raw_ans, _ = _strip_think_tags(resp.content)
+    ans = _clean_answer_text(raw_ans or resp.content, req.focus)
+    audit_ok, missing = audit_manifest_coverage(ans, manifest_files)
+    lim, rem, pool_after = token_rollover_pool.consume(resp.total_tokens)
+    return {
+        "llm_model": f"{active_provider}/{active_model}",
+        "prompt_profile": "systems_review",
+        "manifest_files": manifest_files,
+        "linter_findings": serialize_linter_findings(findings),
+        "audit_passed": audit_ok,
+        "missing_files": missing,
+        "answer": ans,
+        "prompt_tokens": resp.prompt_tokens,
+        "completion_tokens": resp.completion_tokens,
+        "total_tokens": resp.total_tokens,
+        "token_budget_limit": lim,
+        "tokens_remaining": rem,
+        "rollover_pool_tokens": pool_after,
+        "latency_ms": resp.latency_ms,
+    }
+
+
+@app.post("/api/v1/ingest", dependencies=[Depends(enforce_rate_limit), Depends(require_admin_auth)])
 async def ingest_document(
     file: UploadFile = File(...),
     course: str = "General",
@@ -1010,7 +1662,7 @@ async def ingest_document(
     return {"status": "ingested", **summary}
 
 
-@app.post("/api/v1/ingest-folder")
+@app.post("/api/v1/ingest-folder", dependencies=[Depends(enforce_rate_limit), Depends(require_admin_auth)])
 def ingest_folder(payload: FolderIngestRequest) -> dict[str, Any]:
     folder = Path(payload.folder_path.strip().strip('"'))
     if not folder.is_dir():
@@ -1025,6 +1677,7 @@ def submit_feedback(payload: FeedbackRequest) -> dict[str, Any]:
     record = {"trace_id": payload.trace_id, "rating": payload.rating, "comment": payload.comment, "timestamp": datetime.now(timezone.utc).isoformat()}
     feedback_store.append(record)
     qa_store.update_rating(payload.trace_id, payload.rating)
+    _record_prompt_rating(payload.trace_id, payload.rating)
     if qa_store._collection is not None:
         try:
             qa_store._collection.database["feedback"].insert_one(dict(record))

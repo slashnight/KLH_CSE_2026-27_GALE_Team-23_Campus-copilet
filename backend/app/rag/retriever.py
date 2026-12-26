@@ -253,11 +253,39 @@ class HybridRetriever:
 
         broad = len(_tokenize(query)) == 0 or bool(_BROAD_QUERY_RE.search(query))
         top_found = max((c.score for c in candidates), default=0.0)
-        if filtered and (doc_id or (effective_course and broad)) and top_found < self.abstention_threshold:
-            candidates = [_to_retrieved(ch, max(self.abstention_threshold, 0.35)) for ch in filtered[:top_k]]
+        if filtered and (doc_id or ((effective_course or allowed_lower) and broad)) and top_found < self.abstention_threshold:
+            if allowed_lower and len(allowed_lower) > 1:
+                # Spread fallback chunks evenly across every selected course checkbox
+                by_course: dict[str, list[DocumentChunk]] = {}
+                for ch in filtered:
+                    by_course.setdefault(ch.course.lower(), []).append(ch)
+                picked: list[DocumentChunk] = []
+                idx = 0
+                course_lists = list(by_course.values())
+                while len(picked) < top_k and any(idx < len(cl) for cl in course_lists):
+                    for cl in course_lists:
+                        if idx < len(cl) and len(picked) < top_k:
+                            picked.append(cl[idx])
+                    idx += 1
+                candidates = [_to_retrieved(ch, max(self.abstention_threshold, 0.35)) for ch in picked]
+            else:
+                candidates = [_to_retrieved(ch, max(self.abstention_threshold, 0.35)) for ch in filtered[:top_k]]
 
         candidates.sort(key=lambda c: c.score, reverse=True)
-        top_chunks = candidates[:top_k]
+        # Keep diverse, high-signal chunks (avoid near-identical duplicates crowding the context window)
+        deduped: list[RetrievedChunk] = []
+        seen_signatures: set[tuple[str, int, str]] = set()
+        for ch in candidates:
+            sig = (ch.doc_id, ch.page, ch.text[:120].lower())
+            if sig in seen_signatures:
+                continue
+            seen_signatures.add(sig)
+            deduped.append(ch)
+            if len(deduped) >= top_k:
+                break
+        if doc_id and broad and len(deduped) > 1:
+            deduped.sort(key=lambda c: (c.page, c.chunk_id))
+        top_chunks = deduped
         top_score = top_chunks[0].score if top_chunks else 0.0
         if not top_chunks or top_score < self.abstention_threshold:
             return RetrievalResult(

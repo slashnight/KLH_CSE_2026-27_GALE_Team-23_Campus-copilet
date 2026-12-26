@@ -43,7 +43,7 @@ def extract_course_codes(text: str) -> list[str]:
     return sorted(set(_COURSE_CODE_RE.findall(text.upper())))
 
 
-def chunk_text(text: str, chunk_size: int = 300, overlap_ratio: float = 0.15) -> list[str]:
+def chunk_text(text: str, chunk_size: int = 180, overlap_ratio: float = 0.20) -> list[str]:
     words = text.split()
     if not words:
         return []
@@ -249,6 +249,7 @@ class DualStoreIngestor:
                 try:
                     mongo_db["documents"].delete_one({"doc_id": doc_id})
                     mongo_db["pages"].delete_many({"doc_id": doc_id})
+                    mongo_db["chunks"].delete_many({"doc_id": doc_id})
                 except Exception:
                     pass
             return True
@@ -285,6 +286,7 @@ class DualStoreIngestor:
             try:
                 mongo_db["documents"].delete_many({"doc_id": {"$in": list(stale_ids)}})
                 mongo_db["pages"].delete_many({"doc_id": {"$in": list(stale_ids)}})
+                mongo_db["chunks"].delete_many({"doc_id": {"$in": list(stale_ids)}})
             except Exception:
                 pass
         return len(stale_ids)
@@ -314,7 +316,7 @@ class DualStoreIngestor:
         batch: str = "2025-2029",
         status: str = "active",
         effective_date: str = "2025-07-01",
-        chunk_size: int = 300,
+        chunk_size: int = 180,
         persist: bool = True,
     ) -> dict[str, Any]:
         resolved_path = file_path.resolve()
@@ -372,6 +374,15 @@ class DualStoreIngestor:
                     {"$set": {"doc_id": doc_id, "doc_title": resolved_title, "course": course, "regulation_year": regulation_year, "batch": batch, "status": status, "page": page_num, "text": page_text}},
                     upsert=True,
                 )
+            mongo_db["chunks"].delete_many({"doc_id": doc_id})
+            if chunks_to_store:
+                mongo_db["chunks"].insert_many([asdict(c) for c in chunks_to_store])
+            try:
+                mongo_db["chunks"].create_index([("doc_id", 1)])
+                mongo_db["chunks"].create_index([("course", 1)])
+                mongo_db["chunks"].create_index([("chunk_id", 1)], unique=True)
+            except Exception:
+                pass
             stored_mongo = True
 
         return {
@@ -394,7 +405,7 @@ class DualStoreIngestor:
         regulation_year: str = "2025",
         batch: str = "2025-2029",
         status: str = "active",
-        chunk_size: int = 300,
+        chunk_size: int = 180,
     ) -> dict[str, Any]:
         if not folder_path.exists() or not folder_path.is_dir():
             raise FileNotFoundError(f"Folder not found: {folder_path}")
@@ -441,7 +452,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Ingest course folders into data/knowledge_base.json & MongoDB")
     parser.add_argument("--docs-dir", "--pdf-dir", dest="docs_dir", type=Path, default=Path("../data/raw_pdfs"))
     parser.add_argument("--course", type=str, default=None)
-    parser.add_argument("--chunk-size", type=int, default=300)
+    parser.add_argument("--chunk-size", type=int, default=180)
     args = parser.parse_args()
 
     ingestor = DualStoreIngestor()

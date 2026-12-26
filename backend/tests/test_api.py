@@ -11,6 +11,8 @@ from unittest.mock import patch
 
 os.environ["APP_ENV"] = "test"
 os.environ["ROUTER_MODE"] = "heuristic"
+os.environ["DEFAULT_LLM_PROVIDER"] = "ollama"
+os.environ["DEFAULT_LLM_MODEL"] = "llama3.2:latest"
 
 from app import main as app_main
 from app.llm.client import LLMResponse
@@ -528,7 +530,7 @@ class TestFastAPIGateway(unittest.TestCase):
         tool_names = {t["name"] for t in tools_res["tools"]}
         self.assertEqual(
             tool_names,
-            {"fetch_academic_calendars", "fetch_campus_events", "fetch_klu_erp_portal"},
+            {"fetch_academic_calendars", "fetch_campus_events", "fetch_klu_erp_portal", "fetch_custom_url"},
         )
 
         mock_llm = LLMResponse(
@@ -564,6 +566,20 @@ class TestFastAPIGateway(unittest.TestCase):
             )
             self.assertEqual(r_erp.route, "mcp:fetch_klu_erp_portal")
             self.assertIn("newerp.kluniversity.in", r_erp.citations[0].doc_title)
+
+            # Custom URL pasted in question routes to fetch_custom_url with smart filters
+            r_custom = app_main.chat(
+                app_main.ChatRequest(query="Check https://example.com/events for 2026 workshops", language="en"),
+                _fake_request(),  # type: ignore[arg-type]
+            )
+            self.assertEqual(r_custom.route, "mcp:fetch_custom_url")
+            self.assertIn("example.com/events", r_custom.citations[0].doc_title)
+
+            # Non-public loopback URLs are blocked for safety
+            unsafe = app_main.invoke_mcp_tool(
+                app_main.MCPCallRequest(tool_name="fetch_custom_url", arguments={"url": "http://127.0.0.1:8080/health"})
+            )
+            self.assertFalse(unsafe["ok"])
 
     def test_models_endpoint_and_per_request_model_switching(self) -> None:
         models_res = app_main.list_available_models()
@@ -706,6 +722,222 @@ class TestFastAPIGateway(unittest.TestCase):
             # Documents endpoint also supports comma-separated multi-course filtering
             docs = app_main.list_documents(course="AOOP course,CIS course")
             self.assertEqual({d["course"] for d in docs["documents"]}, {"AOOP course", "CIS course"})
+
+            # Broad query ("summarize") across multiple checked courses must NOT abstain and should cover both courses
+            broad_multi = app_main.retriever.retrieve("summarize", courses=["AOOP course", "CIS course"], top_k=4)
+            self.assertFalse(broad_multi.abstain)
+            self.assertEqual({c.course for c in broad_multi.chunks}, {"AOOP course", "CIS course"})
+
+    def test_dynamic_rag_prompt_profile_selection(self) -> None:
+        profiles = app_main.list_prompt_profiles()
+        self.assertEqual(profiles["count"], 10)
+        self.assertEqual(app_main.select_prompt_profile("Compare TCP vs UDP")[0], "comparison")
+        self.assertEqual(app_main.select_prompt_profile("Summarize AOOP Session 1")[0], "summary")
+        self.assertEqual(app_main.select_prompt_profile("Explain how recursion works with an example")[0], "explainer")
+        self.assertEqual(app_main.select_prompt_profile("Give me viva exam prep MCQs for CNNP")[0], "exam_prep")
+        self.assertEqual(app_main.select_prompt_profile("Show AWS CLI command for EC2 experiment 5")[0], "code_lab")
+        self.assertEqual(app_main.select_prompt_profile("What is the minimum attendance policy rule?")[0], "policy_rules")
+        self.assertEqual(app_main.select_prompt_profile("Show ACM KLH events", is_mcp=True)[0], "mcp_web")
+        self.assertEqual(app_main.select_prompt_profile("Give a file-by-file systems review and find bugs")[0], "systems_review")
+        self.assertEqual(app_main.select_prompt_profile("What is TCP?")[0], "quick_fact")
+
+    def test_deterministic_linter_and_structured_review_endpoint(self) -> None:
+        from app.rag.linter import audit_manifest_coverage, run_static_linter
+
+        sample = (
+            "class MongoLogger:\n"
+            "    def close(self):\n"
+            "        pass\n"
+            "    def close(self):\n"
+            "        pass\n"
+            "pip install requirements.py\n"
+            "See llm-client.py and llm_client.py\n"
+            "MODEL = 'gemini-3-flash-pro'\n"
+            "cost = PRICING['gemini-3.8-flash']\n"
+        )
+        findings = run_static_linter([("Week3.docx", sample)])
+        cats = {f.category for f in findings}
+        self.assertEqual(cats, {"code_defect", "cli_path_typo", "model_config_drift"})
+
+        ok, missing = audit_manifest_coverage("| Week3.docx | Monitoring | Gemini | MongoLogger |", ["Week3.docx"])
+        self.assertTrue(ok)
+        self.assertEqual(missing, [])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            course_dir = root / "GEN AI course"
+            course_dir.mkdir()
+            (course_dir / "Week3.txt").write_text(sample, encoding="utf-8")
+            app_main.ingest_folder(app_main.FolderIngestRequest(folder_path=str(root)))
+
+            mock_resp = LLMResponse(
+                content="| Week3.txt | Monitoring | Gemini | MongoLogger |\n\n### Week3.txt\nDuplicate close() found.",
+                provider="openrouter",
+                model="meta-llama/llama-3.3-70b-instruct:free",
+                prompt_tokens=120,
+                completion_tokens=45,
+                total_tokens=165,
+                latency_ms=20.0,
+                estimated_cost_usd=0.0,
+            )
+            with patch.object(app_main.llm_client, "generate", return_value=mock_resp):
+                rev = app_main.run_structured_review(app_main.StructuredReviewRequest(course="GEN AI course"))
+            self.assertEqual(rev["prompt_profile"], "systems_review")
+            self.assertTrue(rev["audit_passed"])
+            self.assertGreaterEqual(len(rev["linter_findings"]), 3)
+
+    def test_health_security_fields_and_cloud_model_listing(self) -> None:
+        health = app_main.health()
+        self.assertIn("environment", health)
+        self.assertIn("cors_restricted", health)
+        self.assertIn("admin_auth_enabled", health)
+        self.assertIn("rate_limit_per_min", health)
+
+        with patch.object(app_main.settings, "groq_api_key", "gsk-test-key"), patch.object(
+            app_main.settings, "gemini_api_key", "gem-test-key"
+        ), patch.object(app_main.settings, "openrouter_api_key", "sk-or-test-key"):
+            models = app_main.list_available_models()["models"]
+            names = {m["name"] for m in models}
+            self.assertIn("groq/llama-3.3-70b-versatile", names)
+            self.assertIn("gemini/gemini-helium", names)
+            self.assertIn("gemini/gemini-2.0-flash", names)
+            self.assertIn("openrouter/z-ai/glm-5.3:free", names)
+            self.assertIn("openrouter/nvidia/nemotron-3.5-lightning:free", names)
+            self.assertIn("openrouter/google/gemini-helium", names)
+            self.assertIn("openrouter/~google/gemini-flash-latest", names)
+
+        self.assertEqual(
+            app_main._parse_provider_model("z-ai/glm-5.3:free"),
+            ("openrouter", "z-ai/glm-5.3:free"),
+        )
+        self.assertEqual(
+            app_main._parse_provider_model("nvidia/nemotron-3.5-lightning:free"),
+            ("openrouter", "nvidia/nemotron-3.5-lightning:free"),
+        )
+
+        self.assertEqual(
+            app_main._parse_provider_model("openrouter/google/gemini-helium"),
+            ("openrouter", "google/gemini-helium"),
+        )
+        self.assertEqual(
+            app_main._parse_provider_model("meta-llama/llama-3.3-70b-instruct:free"),
+            ("openrouter", "meta-llama/llama-3.3-70b-instruct:free"),
+        )
+
+        self.assertEqual(
+            app_main._parse_provider_model("gemini/gemini-helium"),
+            ("gemini", "gemini-helium"),
+        )
+        self.assertEqual(
+            app_main._parse_provider_model("groq/llama-3.3-70b-versatile"),
+            ("groq", "llama-3.3-70b-versatile"),
+        )
+        self.assertEqual(
+            app_main._parse_provider_model("qwen3:4b"),
+            (app_main.settings.default_llm_provider.lower().strip(), "qwen3:4b"),
+        )
+
+    def test_gemini_helium_uses_interactions_api(self) -> None:
+        from types import SimpleNamespace
+        from app.llm.client import UnifiedLLMClient
+
+        captured: dict[str, object] = {}
+
+        class FakeInteractions:
+            def create(self, **kwargs: object) -> object:
+                captured.update(kwargs)
+                return SimpleNamespace(
+                    output_text="Minimum attendance is 75%.",
+                    usage=SimpleNamespace(input_tokens=42, output_tokens=8),
+                )
+
+        client = UnifiedLLMClient(audit_logger=app_main.audit_logger)
+        with patch.object(client, "_build_genai_client", return_value=SimpleNamespace(interactions=FakeInteractions())):
+            resp = client.generate(
+                messages=[
+                    {"role": "system", "content": "Be concise."},
+                    {"role": "user", "content": "What is the attendance rule?"},
+                ],
+                provider="gemini",
+                model="gemini-helium",
+            )
+        self.assertEqual(resp.content, "Minimum attendance is 75%.")
+        self.assertEqual(resp.provider, "gemini")
+        self.assertEqual(resp.model, "gemini-helium")
+        self.assertEqual(resp.prompt_tokens, 42)
+        self.assertEqual(resp.completion_tokens, 8)
+        self.assertEqual(captured["model"], "gemini-helium")
+        self.assertEqual(captured["generation_config"], {"thinking_level": "low"})
+        self.assertIn("What is the attendance rule?", str(captured["input"]))
+
+    def test_normal_chat_mode_skips_folders_and_mcp(self) -> None:
+        mock_resp = LLMResponse(
+            content="Hey! I'm doing great. How can I help you today?",
+            provider="ollama",
+            model="llama3.2:latest",
+            prompt_tokens=20,
+            completion_tokens=12,
+            total_tokens=32,
+            latency_ms=10.0,
+            estimated_cost_usd=0.0,
+        )
+        with patch.object(app_main.llm_client, "generate", return_value=mock_resp):
+            res = app_main.chat(
+                app_main.ChatRequest(
+                    query="what are all the subjects and events?",
+                    language="en",
+                    normal_chat=True,
+                ),
+                _fake_request(),  # type: ignore[arg-type]
+            )
+        self.assertEqual(res.route, "general_llm")
+        self.assertEqual(res.matched_course, "Normal Chat")
+        self.assertEqual(res.citations, [])
+        self.assertIn("doing great", res.answer)
+
+    def test_16k_token_rollover_pool_across_prompts(self) -> None:
+        pool = app_main._TokenRolloverPool(16000)
+        self.assertEqual(pool.next_limit(), 16000)
+        lim1, rem1, saved1 = pool.consume(1200)
+        self.assertEqual((lim1, rem1, saved1), (16000, 14800, 14800))
+
+        self.assertEqual(pool.next_limit(), 14800)
+        lim2, rem2, saved2 = pool.consume(3800)
+        self.assertEqual((lim2, rem2, saved2), (14800, 11000, 11000))
+
+        # Exhausting the pool cleanly refills back to 16,000 for the next prompt
+        lim3, rem3, saved3 = pool.consume(12000)
+        self.assertEqual((lim3, rem3, saved3), (11000, 0, 0))
+        self.assertEqual(pool.next_limit(), 16000)
+
+    def test_admin_auth_and_rate_limiting_on_write_endpoints(self) -> None:
+        from fastapi import HTTPException
+        from types import SimpleNamespace
+
+        def _req(headers: dict[str, str] | None = None, host: str = "10.0.0.9") -> object:
+            return SimpleNamespace(headers=headers or {}, client=SimpleNamespace(host=host))
+
+        with patch.object(app_main.settings, "admin_api_key", "super-secret-key"):
+            with self.assertRaises(HTTPException) as ctx_missing:
+                app_main.require_admin_auth(_req())  # type: ignore[arg-type]
+            self.assertEqual(ctx_missing.exception.status_code, 401)
+
+            with self.assertRaises(HTTPException) as ctx_wrong:
+                app_main.require_admin_auth(_req({"x-api-key": "wrong"}))  # type: ignore[arg-type]
+            self.assertEqual(ctx_wrong.exception.status_code, 401)
+
+            # Both X-API-Key and Authorization: Bearer are accepted
+            app_main.require_admin_auth(_req({"x-api-key": "super-secret-key"}))  # type: ignore[arg-type]
+            app_main.require_admin_auth(_req({"authorization": "Bearer super-secret-key"}))  # type: ignore[arg-type]
+
+        app_main._RATE_BUCKETS.clear()
+        with patch.object(app_main.settings, "rate_limit_per_min", 2):
+            app_main.enforce_rate_limit(_req(host="203.0.113.5"))  # type: ignore[arg-type]
+            app_main.enforce_rate_limit(_req(host="203.0.113.5"))  # type: ignore[arg-type]
+            with self.assertRaises(HTTPException) as ctx_rl:
+                app_main.enforce_rate_limit(_req(host="203.0.113.5"))  # type: ignore[arg-type]
+            self.assertEqual(ctx_rl.exception.status_code, 429)
+        app_main._RATE_BUCKETS.clear()
 
 
 if __name__ == "__main__":

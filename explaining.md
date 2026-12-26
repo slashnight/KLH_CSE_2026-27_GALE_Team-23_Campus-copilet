@@ -10,131 +10,100 @@ This guide explains **what every folder and every file** in `campus-policy-copil
 
 | File | What It Does & Purpose |
 | :--- | :--- |
-| `.env` | Active local Windows settings: Ollama URL (`http://127.0.0.1:11434/v1`), default model (`llama3.2:latest`), `OLLAMA_NUM_CTX` (`4096` locally for faster CPU speed), MongoDB URI (`mongodb://127.0.0.1:27017`), database (`campus_copilot`), similarity threshold (`0.72`), and daily budget cap (`5.00`). |
-| `.env.example` | Clean, shareable template of `.env` with default settings (`OLLAMA_NUM_CTX=16384`) and blank optional cloud API keys. |
-| `.gitignore` | Blocks `.env`, API keys/certificates, `data/knowledge_base.json`, logs, `.venv/`, `node_modules/`, `dist/`, and OS/Office temp files from being pushed to GitHub. |
-| `Archicture.md` | Visual architecture diagram, Ollama, MCP & MongoDB connection details, and complete project folder tree. |
+| `.env` | Active local config: `DEFAULT_LLM_PROVIDER` (`openrouter`), `DEFAULT_LLM_MODEL` (`meta-llama/llama-3.3-70b-instruct:free`), `OPENROUTER_API_KEY`, `GEMINI_API_KEY`, `GEMINI_THINKING_LEVEL`, `OLLAMA_BASE_URL`, `OLLAMA_NUM_CTX`, `MONGODB_URI`, `MONGODB_DB`, and budget caps. |
+| `.env.example` | Shareable template of `.env` including production hardening variables (`CORS_ORIGINS`, `ADMIN_API_KEY`, `RATE_LIMIT_PER_MIN`). |
+| `.gitignore` | Blocks `.env`, API keys/certificates, `data/knowledge_base.json`, logs, `.venv/`, `node_modules/`, `dist/`, and temp files from Git. |
+| `Archicture.md` | System architecture diagram, request flow, deployment architecture, model test results, and clean full folder tree. |
 | `explaining.md` | This document — explains every folder and file in the repository. |
-| `README.md` | Front-door overview, prerequisites, quick-start commands (`npm install`, `npm run dev`), and feature summary. |
-| `package.json` | Defines unified root npm scripts: `install` (`postinstall`), `dev`, `start`, `test`, `build`, and `ingest`. |
+| `README.md` | Front-door overview, prerequisites, complete Windows PowerShell run guide, and feature summary. |
+| `render.yaml` | Render backend Docker blueprint with `/health` check and secret env var placeholders. |
+| `package.json` | Root npm scripts: `install` (`postinstall`), `dev`, `start`, `test`, `build`, and `ingest`. |
 | `package-lock.json` | Root npm lockfile. |
 | `pyrightconfig.json` | Configures Pyright/Pylance to resolve imports from `.venv` and `backend/`. |
 
 ---
 
-## 2. CI/CD Folder (`.github/`)
+## 2. CI/CD & Automation (`.github/` and `scripts/`)
 
 | File | What It Does & Purpose |
 | :--- | :--- |
-| `.github/workflows/ci-cd.yml` | GitHub Actions workflow running `pytest` and `npm run build` on `windows-latest` on pushes and pull requests. |
+| `.github/workflows/ci-cd.yml` | GitHub Actions workflow running `pytest` and `npm run build` on `windows-latest`. |
+| `scripts/setup.mjs` | Creates `.env` from `.env.example` if missing, installs `frontend/` packages, creates `.venv`, and installs `backend/requirements.txt`. |
+| `scripts/dev.mjs` | Reads `BACKEND_PORT` from `.env`, starts Ollama if offline, checks MongoDB, launches FastAPI (`:8080`) and Vite (`:5173`). |
 
 ---
 
-## 3. Automation Scripts (`scripts/`)
+## 3. Backend Root (`backend/`)
 
 | File | What It Does & Purpose |
 | :--- | :--- |
-| `scripts/setup.mjs` | Triggered automatically by `npm install`: creates `.env` from `.env.example` if missing, installs `frontend/` npm packages, creates `.venv`, and installs `backend/requirements.txt`. |
-| `scripts/dev.mjs` | Triggered by `npm run dev` / `npm start`: reads `BACKEND_PORT` from `.env`, auto-starts Ollama silently if offline, checks MongoDB on `127.0.0.1:27017`, launches FastAPI (`:8080`) and Vite (`:5173`), and prints the live URLs. |
+| `backend/Dockerfile` | Production Python 3.12-slim Docker image running `uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8080}`. |
+| `backend/.dockerignore` | Excludes `.venv/`, tests, caches, and `.env` from Docker build context. |
+| `backend/pyproject.toml` | Python metadata and `pytest` settings (`pythonpath = ["."]`, `testpaths = ["tests"]`). |
+| `backend/requirements.txt` | Python dependencies including `fastapi`, `uvicorn`, `openai`, `google-genai`, `PyMuPDF`, `python-docx`, `openpyxl`, `pymongo`, `pyyaml`, and `pytest`. |
 
 ---
 
-## 4. Backend Root (`backend/`)
+## 4. Backend Application (`backend/app/`)
 
+### Core Gateway & Config
 | File | What It Does & Purpose |
 | :--- | :--- |
-| `backend/pyproject.toml` | Python package metadata and `pytest` configuration (`pythonpath = ["."]`, `testpaths = ["tests"]`, `asyncio_mode = "auto"`). |
-| `backend/requirements.txt` | Lists the 13 runtime and test Python dependencies (`fastapi`, `uvicorn`, `python-multipart`, `pydantic`, `pydantic-settings`, `pyyaml`, `openai`, `PyMuPDF`, `python-docx`, `openpyxl`, `pymongo`, `pytest`, `pytest-asyncio`). |
+| `backend/app/config.py` | Cached Pydantic `Settings` loading `.env` keys (`gemini_api_key`, `openrouter_api_key`, `gemini_thinking_level`, `cors_origins`, `admin_api_key`, `rate_limit_per_min`, MongoDB, Ollama). |
+| `backend/app/main.py` | FastAPI server: root `/` status, `/health`, `/api/v1/models`, `/api/v1/chat`, `/api/v1/chat/stream` (SSE next-token streaming), `/api/v1/review` (4-part structured review), `/api/v1/prompts`, `/api/v1/tokens` (16K rollover pool), `/api/v1/mcp/*`, `/api/v1/courses`, `/api/v1/documents`, `/api/v1/ingest`, `/api/v1/ingest-folder`, `/api/v1/rescan`, `/api/v1/history`, and `/api/v1/feedback`. Includes `Normal Chat` mode, smart `_parse_provider_model()`, admin API-key auth, IP rate limiting, and 1-second background chunk watcher. |
+
+### Database (`backend/app/db/`)
+| File | What It Does & Purpose |
+| :--- | :--- |
+| `backend/app/db/qa_store.py` | `MongoQAStore`: stores `qa_history` and `query_logs`, performs model-isolated `>= 0.72` similarity matching, skips `retrieval_only_mode` errors, and falls back to memory when MongoDB is offline. |
+
+### Guardrails (`backend/app/guardrails/`)
+| File | What It Does & Purpose |
+| :--- | :--- |
+| `backend/app/guardrails/safety.py` | Blocks prompt-injection attacks (`detect_prompt_injection`), redacts PII (`redact_pii`), and validates structured citations (`PolicyAnswerSchema`). |
+
+### LLM Layer (`backend/app/llm/`)
+| File | What It Does & Purpose |
+| :--- | :--- |
+| `backend/app/llm/client.py` | `UnifiedLLMClient` supporting **OpenRouter** (`glm-5.3:free`, `nemotron-3.5-lightning:free`, `llama-3.3-70b-instruct:free`, `gemini-helium`, `~google/gemini-flash-latest`, `gemini-4-hydrogen`), **Google Gemini Interactions API** (`client.interactions.create` with `thinking_level`), **Ollama** (`llama3.2:latest`, `qwen3:4b` with env `OLLAMA_NUM_CTX`), **Groq**, and **OpenAI**, plus `AuditLogger` (`llm_traces`). |
+| `backend/app/llm/router.py` | Detects languages (`en`, `te`, `hi`, `ta`, `kn`, `ml`, `code_mixed`), classifies intent (`rag_lookup`, `tool_call`, `abstain`), and translates non-ASCII queries. |
+
+### MCP Campus Connectors (`backend/app/mcp/`)
+| File | What It Does & Purpose |
+| :--- | :--- |
+| `backend/app/mcp/__init__.py` | Exports MCP registry and fallback search helpers. |
+| `backend/app/mcp/campus_connectors.py` | Stdlib-only live connectors with 5-minute TTL cache: **KLH Academic Calendars** (`klh.edu.in/academic-calendars/`), **ACM KLH Events** (`acmklh.com/assets/data.js`, 52 events across `past`, `ongoing`, `upcoming`), and **KL University ERP** (`newerp.kluniversity.in/`, login-gated). |
+
+### RAG & Static Linter (`backend/app/rag/`)
+| File | What It Does & Purpose |
+| :--- | :--- |
+| `backend/app/rag/ingest.py` | Multi-format document parser (`.pdf`, `.doc`, `.docx`, `.pptx`, `.xlsx`, `.csv`, `.txt`, `.md`, `.json`), relative `doc_id` hashing, `prune_missing()`, and MongoDB `documents`/`pages`/`chunks` sync. |
+| `backend/app/rag/linter.py` | Deterministic static pre-checker catching duplicate `def` methods, `pip install` typos, hyphen/underscore mismatches, `PRICING` model ID drift, and placeholder credentials, plus `audit_manifest_coverage()`. |
+| `backend/app/rag/retriever.py` | Course-aware IDF-BM25 retriever with strict multi-course checkbox scoping (even round-robin fallback across checked courses), sequential reading order for broad single-file (`doc_id`) queries, and exhaustive all-files coverage. |
+
+### Deterministic Tools (`backend/app/tools/`)
+| File | What It Does & Purpose |
+| :--- | :--- |
+| `backend/app/tools/academic_tools.py` | Exact Python math for `calculate_cgpa_target`, `check_attendance_eligibility`, and `get_exam_schedule`. |
 
 ---
 
-## 5. Backend Application (`backend/app/`)
+## 5. Prompts & Tests (`backend/prompts/` and `backend/tests/`)
 
-### `backend/app/` (Core Gateway & Config)
-| File | What It Does & Purpose |
-| :--- | :--- |
-| `backend/app/__init__.py` | Marks `backend/app` as a Python package. |
-| `backend/app/config.py` | Loads `.env` and environment variables into a cached `Settings` model (`get_settings()`). |
-| `backend/app/main.py` | FastAPI server: auto-indexes/prunes `data/raw_pdfs/`, pre-warms Ollama on startup, runs dynamic full-capacity token scaling, strips `<think>`/`</think>` reasoning and echoed questions (`_strip_think_tags`, `_clean_answer_text`), deduplicates citations, routes live MCP connectors & multi-course/skip-RAG requests, and serves `/health`, `/api/v1/chat`, `/api/v1/models`, `/api/v1/mcp/tools`, `/api/v1/mcp/call`, `/api/v1/tokens`, `/api/v1/courses`, `/api/v1/documents`, `/api/v1/ingest`, `/api/v1/ingest-folder`, `/api/v1/rescan`, `/api/v1/history`, and `/api/v1/feedback`. |
-
-### `backend/app/db/` (MongoDB Persistence & Cache)
-| File | What It Does & Purpose |
-| :--- | :--- |
-| `backend/app/db/__init__.py` | Marks `db` as a Python package. |
-| `backend/app/db/qa_store.py` | `MongoQAStore`: stores every Q&A (`qa_history`) and query event (`query_logs`), performs **model-isolated** similarity matching (`>= 0.72` with `llm_model` filter, numeric guards, and typo/synonym tolerance), updates ratings, and falls back to memory when MongoDB is offline. |
-
-### `backend/app/guardrails/` (Security & Citation Validation)
-| File | What It Does & Purpose |
-| :--- | :--- |
-| `backend/app/guardrails/__init__.py` | Marks `guardrails` as a Python package. |
-| `backend/app/guardrails/safety.py` | Blocks prompt-injection and system-leakage attempts (`detect_prompt_injection`), redacts emails/phones/12-digit IDs (`redact_pii`), and validates structured citations (`PolicyAnswerSchema`, `validate_with_retry`). |
-
-### `backend/app/llm/` (Ollama Client & Language/Intent Router)
-| File | What It Does & Purpose |
-| :--- | :--- |
-| `backend/app/llm/__init__.py` | Marks `llm` as a Python package. |
-| `backend/app/llm/client.py` | Calls local Ollama (`http://127.0.0.1:11434/v1`, bypassing system proxies) or optional cloud providers via the OpenAI SDK (`UnifiedLLMClient`), reads `OLLAMA_NUM_CTX` from env (default `16384`), passes `num_predict` & `reasoning_effort="none"` for `qwen3`, caches SDK clients, pre-loads Ollama models (`warm_ollama_model_background`), checks readiness (`check_ollama_status`), and logs traces to `llm_traces` (`AuditLogger`). |
-| `backend/app/llm/router.py` | Detects explicit language requests and Indic scripts (`en`, `te`, `hi`, `ta`, `kn`, `ml`, `code_mixed`), classifies intent (`rag_lookup`, `tool_call`, `abstain`), provides language examples, and translates non-ASCII queries into English search terms (`translate_query_with_tokens`). |
-
-### `backend/app/mcp/` (Live Campus Website Connectors)
-| File | What It Does & Purpose |
-| :--- | :--- |
-| `backend/app/mcp/__init__.py` | Exports `MCP_TOOL_DEFINITIONS`, `MCPToolResult`, `call_mcp_tool`, `detect_mcp_tool`, `list_mcp_tools`, and `search_all_mcp_sources`. |
-| `backend/app/mcp/campus_connectors.py` | Stdlib-only live connectors with 5-minute TTL caching and structured filter extraction (`extract_mcp_filters`): **KLH Academic Calendars** (`klh.edu.in/academic-calendars/`), **ACM KLH Events** (`acmklh.com/events.html` + live parser for `assets/data.js`, 52 events across `past`, `ongoing`, and `upcoming`), and **KL University ERP** (`newerp.kluniversity.in/`, honestly login-gated). Also provides `search_all_mcp_sources()` fallback when local course docs don't match. |
-
-### `backend/app/rag/` (Document Parsing & Retrieval)
-| File | What It Does & Purpose |
-| :--- | :--- |
-| `backend/app/rag/__init__.py` | Marks `rag` as a Python package. |
-| `backend/app/rag/ingest.py` | Parses `.pdf`, `.doc`, `.docx`, `.pptx`, `.xlsx`, `.csv`, `.txt`, `.md`, and `.json` files, computes project-relative `doc_id` hashes, prunes stale/duplicate entries (`prune_missing`), saves `data/knowledge_base.json`, and syncs `documents` + `pages` to MongoDB via a pooled client. |
-| `backend/app/rag/retriever.py` | Auto-detects target course folders (`AOOP`, `CNNP`, `GEN AI`, `CIS`), enforces strict multi-course checkbox scoping (`courses: list[str]`), supports Malayalam + Indic Unicode tokens, runs IDF-BM25 + boundary-safe filename/course-code search (`HybridRetriever`), and returns Page 1 of every file for exhaustive folder queries. |
-
-### `backend/app/tools/` (Deterministic Academic Calculators)
-| File | What It Does & Purpose |
-| :--- | :--- |
-| `backend/app/tools/__init__.py` | Marks `tools` as a Python package. |
-| `backend/app/tools/academic_tools.py` | Executes exact Python math for `calculate_cgpa_target`, `check_attendance_eligibility`, and `get_exam_schedule`, and extracts arguments from natural-language questions (`extract_tool_args_from_query`). |
+- **10 Specialized YAML Prompt Profiles (`backend/prompts/`):** `rag_policy_v1.yaml`, `rag_summary.yaml`, `rag_explainer.yaml`, `rag_comparison.yaml`, `rag_mcp_web.yaml`, `rag_exam_prep.yaml`, `rag_code_lab.yaml`, `rag_policy_rules.yaml`, `rag_quick_fact.yaml`, and `rag_systems_review.yaml` (all synced into MongoDB `prompt_profiles`).
+- **4 Test Modules (`backend/tests/` — 41 tests passing):**
+  - `test_api.py` (23 tests): endpoints, auth, rate limiting, Gemini Helium Interactions API, OpenRouter `:free` routing, Normal Chat, 16K rollover pool, deterministic linter, and `POST /api/v1/review`.
+  - `test_judge.py` (6 tests): calculators, NL extraction, rubric calibration.
+  - `test_retrieval.py` (5 tests): `Hit Rate@5`, `MRR`, traps, metadata filters, multi-format parsers.
+  - `test_security.py` (7 tests): 15 adversarial prompts, PII redaction, citation validation.
 
 ---
 
-## 6. Backend Prompts & Tests (`backend/prompts/` and `backend/tests/`)
+## 6. Frontend & Deployment Configs (`frontend/`)
 
 | File | What It Does & Purpose |
 | :--- | :--- |
-| `backend/prompts/rag_policy_v1.yaml` | Active model-agnostic **v2** grounded system prompt (`{active_model}`): answer only what is asked, never repeat the question, explain in simple beginner-friendly language, cover all files/topics completely, stay faithful to sources/MCP links, and defend against prompt injection. |
-| `backend/tests/__init__.py` | Marks `tests` as a Python package. |
-| `backend/tests/test_api.py` | 16 API tests covering `/health`, injection blocking, NL academic tools, folder ingestion, Telugu course scoping, catalog overview, dynamic token budgets, MCP routing + filters, live model switching + model-isolated cache + `</think>` / echoed-question cleanup, multi-course checkbox scoping, all-files coverage, MongoDB Q&A cache/invalidation, follow-ups/examples/chat summary, kill-switch, and feedback. |
-| `backend/tests/test_judge.py` | 6 tests verifying CGPA/attendance/exam calculators, natural-language argument extraction, explicit language detection, and judge rubric scoring. |
-| `backend/tests/test_retrieval.py` | 5 tests verifying `Hit Rate@5` & `MRR` on `data/golden_set.json`, abstention traps, metadata filters, chunk overlap, and multi-format parsers. |
-| `backend/tests/test_security.py` | 7 tests verifying 15 adversarial injection/leakage prompts, benign queries, PII redaction, and Pydantic citation retry/fallback. |
-
----
-
-## 7. Data & Course Materials (`data/`)
-
-| File / Folder | What It Does & Purpose |
-| :--- | :--- |
-| `data/golden_set.json` | 52 multilingual policy evaluation questions (including 10 abstention traps) used by `backend/tests/test_retrieval.py`. |
-| `data/knowledge_base.json` | Local persisted search index of all 30 course files (225 chunks), auto-generated from `data/raw_pdfs/`. |
-| `data/raw_pdfs/AOOP course/` | Course folder with `AOOP — Advanced Object Oriented Programming.pdf` and `Sessions/Session 1.docx`–`Session 3.docx` (4 files). |
-| `data/raw_pdfs/CIS course/` | Course folder with `2520030125_Practical/` (`Expirement 1/Practical-1.1`–`1.3.pdf`, `CDIS_Experiment_2`–`7.docx`) and `2520030125_Skill/CDIS_Exp-4.docx` (10 files). |
-| `data/raw_pdfs/CNNP course/` | Course folder with `CNNP Course Handout.pdf` and `SKILL exp/CN-Skill-1.pdf`–`CN-Skill-4.pdf` (5 files). |
-| `data/raw_pdfs/GEN AI course/` | Course folder with `GALE — Generative Ai And Ai Platform Engineering.pdf` and `WEEK exp/Week1.docx`–`Week10.docx` (11 files). |
-
----
-
-## 8. Frontend Web App (`frontend/` and `frontend/src/`)
-
-| File | What It Does & Purpose |
-| :--- | :--- |
-| `frontend/index.html` | Dark-themed HTML host page mounting `#root`. |
-| `frontend/package.json` | Declares React 18, TypeScript, Vite 5, Tailwind CSS, and `lucide-react` icons plus `dev`/`build`/`preview` scripts. |
-| `frontend/package-lock.json` | Locks exact frontend npm dependency versions. |
-| `frontend/postcss.config.js` | Configures PostCSS with Tailwind CSS and Autoprefixer. |
-| `frontend/tailwind.config.js` | Configures Tailwind CSS class scanning across `index.html` and `src/`. |
-| `frontend/tsconfig.json` | Strict TypeScript compiler settings for `frontend/src/`. |
-| `frontend/vite.config.ts` | Configures the Vite development server on port `5173`. |
-| `frontend/src/main.tsx` | React DOM entrypoint rendering `<App />`. |
-| `frontend/src/index.css` | Loads Tailwind CSS base, component, and utility styles. |
-| `frontend/src/vite-env.d.ts` | TypeScript definitions for Vite's `import.meta.env`. |
-| `frontend/src/App.tsx` | Full chat workspace: live model selector dropdown (`llama3.2:latest` ↔ `qwen3:4b`) with live status/token/loading/re-ask updates, language selector (including Malayalam), **Courses** sidebar with **All / Multi-Folder / None (Links & Web)** checkboxes and a recursive expandable folder tree down to every file, **Revise (MongoDB)** tab, Upload & Folder indexing, starter cards, multi-turn chat, **Summarize Chat**, clickable citations + quote preview, `Read → Thought → Verified` trace, tool calculation cards, and feedback buttons. |
+| `frontend/vercel.json` | Vercel SPA rewrite configuration (`npm run build` → `dist`). |
+| `frontend/netlify.toml` | Netlify build and SPA redirect configuration. |
+| `frontend/src/App.tsx` | Full chat workspace: live model selector dropdown (OpenRouter, Gemini, Ollama, Groq, OpenAI), language selector, **Courses** sidebar with **All Courses**, **None (Links / Web)**, **Normal Chat**, multi-folder checkboxes, recursive expandable file tree, **Revise (MongoDB)** tab, Upload/Folder indexing, citations, `Read → Thought → Verified` trace, and feedback buttons. |
+| `frontend/src/main.tsx`, `index.css`, `vite-env.d.ts` | React entrypoint, Tailwind styles, and Vite TS types. |
