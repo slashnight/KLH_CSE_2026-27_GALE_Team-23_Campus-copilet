@@ -41,6 +41,7 @@ class Settings(BaseSettings):
     daily_budget_usd: float = float(os.getenv("DAILY_BUDGET_USD", "5.00"))
     cors_origins: str = os.getenv("CORS_ORIGINS", "*")
     admin_api_key: str = os.getenv("ADMIN_API_KEY", "")
+    client_api_key: str = os.getenv("CLIENT_API_KEY", "")
     rate_limit_per_min: int = int(os.getenv("RATE_LIMIT_PER_MIN", "60"))
     multilingual_min_latency_sec: float = float(os.getenv("MULTILINGUAL_MIN_LATENCY_SEC", "60.0"))
     enable_verification_pass: bool = os.getenv("ENABLE_VERIFICATION_PASS", "true").lower() == "true"

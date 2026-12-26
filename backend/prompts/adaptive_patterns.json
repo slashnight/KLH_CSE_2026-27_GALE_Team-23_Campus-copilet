@@ -1,0 +1,36 @@
+{
+  "version": "1.0",
+  "description": "Self-updating store of proven answering processes and adaptive prompt hints used by all models.",
+  "patterns": [
+    {
+      "pattern_id": "seed_structured_lab_review",
+      "profile": "systems_review",
+      "keywords": ["review", "bugs", "typos", "caveats", "file", "lab", "week"],
+      "answering_process": "1) Summary Table -> 2) File-by-File Step-by-Step Breakdown -> 3) Bugs, Typos & Caveats merged with deterministic linter findings.",
+      "prompt_hint": "Always verify every file in MANIFEST_FILES appears in both the table and breakdown, and separate CLI/path mistakes from code defects.",
+      "uses": 0,
+      "positive_ratings": 0,
+      "source": "seed"
+    },
+    {
+      "pattern_id": "seed_beginner_step_by_step",
+      "profile": "explainer",
+      "keywords": ["explain", "how", "understand", "beginner", "example", "simple"],
+      "answering_process": "1) One-sentence plain-English intuition -> 2) Numbered step-by-step flow -> 3) Concrete small example from the course file.",
+      "prompt_hint": "Avoid repeating the student's question; define jargon in plain words immediately.",
+      "uses": 0,
+      "positive_ratings": 0,
+      "source": "seed"
+    },
+    {
+      "pattern_id": "seed_mcp_filtered_summary",
+      "profile": "mcp_web",
+      "keywords": ["event", "events", "calendar", "erp", "timetable", "attendance", "upcoming", "past"],
+      "answering_process": "1) Check all applied timeframe/year filters -> 2) Extract only matching items -> 3) Return concise bullet list with direct source URL.",
+      "prompt_hint": "Never dump raw webpage navigation or full HTML text; answer only the student's exact filter request.",
+      "uses": 0,
+      "positive_ratings": 0,
+      "source": "seed"
+    }
+  ]
+}

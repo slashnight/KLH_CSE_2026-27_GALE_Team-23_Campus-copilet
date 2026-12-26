@@ -93,9 +93,31 @@ def _file_stem(doc_title: str) -> str:
     return doc_title.replace("\\", "/").split("/")[-1].rsplit(".", 1)[0].lower()
 
 
+_QUERY_SYNONYMS: dict[str, tuple[str, ...]] = {
+    "attendance": ("75%", "condonation", "detained", "eligibility"),
+    "syllabus": ("units", "modules", "outcomes", "topics"),
+    "exam": ("mid", "semester", "hall", "schedule"),
+    "marks": ("cgpa", "sgpa", "grade", "credits"),
+    "aws": ("ec2", "s3", "lambda", "iam"),
+    "oop": ("encapsulation", "inheritance", "polymorphism", "class"),
+}
+
+
+def _expand_query_tokens(tokens: list[str]) -> list[str]:
+    expanded = list(tokens)
+    seen = set(tokens)
+    for tok in tokens:
+        for syn in _QUERY_SYNONYMS.get(tok, ()):
+            if syn not in seen:
+                seen.add(syn)
+                expanded.append(syn)
+    return expanded
+
+
 def _lexical_score(query: str, document: str, doc_title: str = "", course: str = "", idf: dict[str, float] | None = None) -> float:
-    q_tokens, d_tokens = _tokenize(query), _tokenize(document)
-    if not q_tokens or not d_tokens:
+    raw_q_tokens = _tokenize(query)
+    q_tokens, d_tokens = _expand_query_tokens(raw_q_tokens), _tokenize(document)
+    if not raw_q_tokens or not d_tokens:
         return 0.0
     q_counts, d_counts = Counter(q_tokens), Counter(d_tokens)
     overlap_raw = sum(min(q_counts[t], d_counts[t]) for t in q_counts)
@@ -107,6 +129,13 @@ def _lexical_score(query: str, document: str, doc_title: str = "", course: str =
         weighted_recall = overlap_raw / len(q_tokens)
 
     base = 0.4 * (overlap_raw / math.sqrt(len(q_tokens) * len(d_tokens))) + 0.6 * weighted_recall
+    # Exact bigram phrase boost for higher precision on specific multi-word questions
+    if len(raw_q_tokens) >= 2:
+        doc_lower = document.lower()
+        for a, b in zip(raw_q_tokens, raw_q_tokens[1:]):
+            if f"{a} {b}" in doc_lower:
+                base = min(1.0, base + 0.12)
+                break
     if doc_title:
         title_tokens = set(_tokenize(re.sub(r"[_\-./\\]+", " ", doc_title)))
         compact_q = re.sub(r"[\s_\-]+", "", query.lower())

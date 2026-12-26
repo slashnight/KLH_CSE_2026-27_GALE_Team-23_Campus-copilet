@@ -37,6 +37,7 @@ from app.llm.router import (
     translate_query_with_tokens,
 )
 from app.mcp import call_mcp_tool, detect_mcp_tool, list_mcp_tools, search_all_mcp_sources
+from app.rag.adaptive_store import AdaptivePatternStore
 from app.rag.ingest import SUPPORTED_EXTENSIONS, DualStoreIngestor
 from app.rag.linter import (
     audit_manifest_coverage,
@@ -59,6 +60,15 @@ qa_store = MongoQAStore(
     db_name=settings.mongodb_db,
     collection_name="qa_history",
     similarity_threshold=settings.qa_similarity_threshold,
+)
+_adaptive_path = (
+    Path(tempfile.gettempdir()) / "cpc_adaptive_patterns_test.json"
+    if settings.app_env == "test"
+    else (settings.prompts_dir / "adaptive_patterns.json")
+)
+adaptive_store = AdaptivePatternStore(
+    json_path=_adaptive_path,
+    mongo_db=qa_store._collection.database if qa_store._collection is not None else None,
 )
 feedback_store: list[dict[str, Any]] = []
 logger = logging.getLogger(__name__)
@@ -318,15 +328,22 @@ if settings.app_env != "test":
     _start_chunk_watcher_background(interval_sec=1.0)
 
 
-app = FastAPI(title="Multilingual Course & Campus Policy Copilot API", version="1.0.0")
+_IS_PROD = settings.app_env.lower().strip() == "production"
+app = FastAPI(
+    title="Multilingual Course & Campus Policy Copilot API",
+    version="1.0.0",
+    docs_url=None if _IS_PROD else "/docs",
+    redoc_url=None if _IS_PROD else "/redoc",
+    openapi_url=None if _IS_PROD else "/openapi.json",
+)
 _CORS_ORIGINS = [o.strip() for o in settings.cors_origins.split(",") if o.strip()] or ["*"]
 _ALLOW_WILDCARD_CORS = "*" in _CORS_ORIGINS
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"] if _ALLOW_WILDCARD_CORS else _CORS_ORIGINS,
     allow_credentials=not _ALLOW_WILDCARD_CORS,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+    allow_headers=["Content-Type", "Authorization", "X-API-Key"],
 )
 
 _RATE_BUCKETS: dict[str, deque[float]] = {}
@@ -353,6 +370,22 @@ def require_admin_auth(request: Request) -> None:
         raise HTTPException(
             status_code=401,
             detail="Missing or invalid API key. Provide X-API-Key or Authorization: Bearer <ADMIN_API_KEY>.",
+        )
+
+
+def require_client_auth(request: Request) -> None:
+    """Enforce CLIENT_API_KEY (or ADMIN_API_KEY) on read/chat endpoints when configured."""
+    expected_client = settings.client_api_key.strip()
+    if not expected_client:
+        return
+    provided = _extract_api_key(request)
+    expected_admin = settings.admin_api_key.strip()
+    ok_client = bool(provided) and hmac.compare_digest(provided, expected_client)
+    ok_admin = bool(expected_admin) and bool(provided) and hmac.compare_digest(provided, expected_admin)
+    if not (ok_client or ok_admin):
+        raise HTTPException(
+            status_code=401,
+            detail="Unauthorized. Provide a valid X-API-Key or Bearer token.",
         )
 
 
@@ -410,6 +443,10 @@ async def budget_kill_switch_middleware(request: Request, call_next: Any) -> Any
     response = await call_next(request)
     response.headers["X-Daily-Spend-USD"] = f"{daily_spend:.6f}"
     response.headers["X-Kill-Switch-Active"] = str(request.state.retrieval_only_mode).lower()
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["Cache-Control"] = "no-store"
     return response
 
 
@@ -503,6 +540,7 @@ class ChatResponse(BaseModel):
     cache_similarity: float | None = None
     verified: bool = False
     complexity: str = "standard"
+    confidence: float = 0.0
     thinking_steps: list[str] = Field(default_factory=list)
     token_budget_limit: int = BASE_PROMPT_TOKEN_BUDGET
     tokens_remaining: int = 0
@@ -599,6 +637,8 @@ def health() -> dict[str, Any]:
         "mcp_connectors": len(list_mcp_tools()),
         "cors_restricted": not _ALLOW_WILDCARD_CORS,
         "admin_auth_enabled": bool(settings.admin_api_key.strip()),
+        "client_auth_enabled": bool(settings.client_api_key.strip()),
+        "docs_disabled": _IS_PROD,
         "rate_limit_per_min": settings.rate_limit_per_min,
         "token_stats": {k: v for k, v in tok_stats.items() if k != "recent_calls"},
         "daily_spend_usd": daily_spend,
@@ -612,14 +652,14 @@ class MCPCallRequest(BaseModel):
     arguments: dict[str, Any] = Field(default_factory=dict)
 
 
-@app.get("/api/v1/mcp/tools")
+@app.get("/api/v1/mcp/tools", dependencies=[Depends(require_client_auth)])
 def get_mcp_tools() -> dict[str, Any]:
     """List all registered MCP campus website/portal connectors."""
     tools = list_mcp_tools()
     return {"protocol": "mcp-style-v1", "count": len(tools), "tools": tools}
 
 
-@app.post("/api/v1/mcp/call")
+@app.post("/api/v1/mcp/call", dependencies=[Depends(enforce_rate_limit), Depends(require_client_auth)])
 def invoke_mcp_tool(payload: MCPCallRequest) -> dict[str, Any]:
     """Execute a registered MCP campus connector tool directly."""
     try:
@@ -743,7 +783,7 @@ def warm_selected_model(payload: WarmModelRequest) -> dict[str, Any]:
     return {"status": "warming", "model": target}
 
 
-@app.get("/api/v1/prompts")
+@app.get("/api/v1/prompts", dependencies=[Depends(require_client_auth)])
 def list_prompt_profiles() -> dict[str, Any]:
     """List all 9 specialized RAG prompt templates with live MongoDB usage & rating stats."""
     stats_map: dict[str, dict[str, Any]] = {}
@@ -784,7 +824,36 @@ def sync_prompt_profiles_endpoint() -> dict[str, Any]:
     return {"status": "synced", "synced_count": _sync_prompts_to_mongo(), "total_files": len(_PROMPT_PROFILES)}
 
 
-@app.get("/api/v1/tokens")
+class AdaptivePatternRequest(BaseModel):
+    pattern_id: str = Field(..., min_length=2, max_length=80)
+    profile: str = Field(default="rag_policy", min_length=2)
+    keywords: list[str] = Field(default_factory=list)
+    answering_process: str = Field(..., min_length=5, max_length=1000)
+    prompt_hint: str = Field(..., min_length=5, max_length=1000)
+
+
+@app.get("/api/v1/adaptive-prompts", dependencies=[Depends(require_client_auth)])
+def list_adaptive_prompts() -> dict[str, Any]:
+    """List learned answering processes & prompt hints from adaptive_patterns.json."""
+    items = adaptive_store.list_patterns()
+    return {"file": str(adaptive_store.json_path), "count": len(items), "patterns": items}
+
+
+@app.post("/api/v1/adaptive-prompts", dependencies=[Depends(enforce_rate_limit), Depends(require_admin_auth)])
+def save_adaptive_prompt(payload: AdaptivePatternRequest) -> dict[str, Any]:
+    """Save a new answering process & reusable prompt hint for all models."""
+    saved = adaptive_store.record_pattern(
+        pattern_id=payload.pattern_id,
+        profile=payload.profile,
+        keywords=payload.keywords,
+        answering_process=payload.answering_process,
+        prompt_hint=payload.prompt_hint,
+        source="manual",
+    )
+    return {"status": "saved", "pattern": saved}
+
+
+@app.get("/api/v1/tokens", dependencies=[Depends(require_client_auth)])
 def get_token_usage(limit: int = 20) -> dict[str, Any]:
     """Return cumulative, per-call, and 16K rollover pool token usage."""
     return {
@@ -794,13 +863,13 @@ def get_token_usage(limit: int = 20) -> dict[str, Any]:
     }
 
 
-@app.get("/api/v1/courses")
+@app.get("/api/v1/courses", dependencies=[Depends(require_client_auth)])
 def list_courses() -> dict[str, Any]:
     courses = ingestor.list_courses()
     return {"count": len(courses), "courses": courses}
 
 
-@app.get("/api/v1/history")
+@app.get("/api/v1/history", dependencies=[Depends(require_client_auth)])
 def list_qa_history(course: str | None = None, search: str | None = None, limit: int = 50) -> dict[str, Any]:
     items = qa_store.list_history(course=course, search=search, limit=limit)
     return {"mongodb_connected": qa_store.connected, "count": len(items), "total_saved": qa_store.count(), "items": items}
@@ -818,7 +887,7 @@ def rescan_courses() -> dict[str, Any]:
     return {"status": "rescanned", **_scan_configured_course_dirs(force=True)}
 
 
-@app.get("/api/v1/documents")
+@app.get("/api/v1/documents", dependencies=[Depends(require_client_auth)])
 def list_documents(course: str | None = None) -> dict[str, Any]:
     allowed = {c.strip().lower() for c in (course or "").split(",") if c.strip()}
     docs = [
@@ -1021,7 +1090,7 @@ def _format_tool_answer(tool_name: str, tool_out: dict[str, Any]) -> str:
     return f"Computed result via deterministic tool `{tool_name}`."
 
 
-@app.post("/api/v1/chat", response_model=ChatResponse)
+@app.post("/api/v1/chat", response_model=ChatResponse, dependencies=[Depends(enforce_rate_limit), Depends(require_client_auth)])
 def chat(req: ChatRequest, request: Request) -> ChatResponse:
     req_start = time.perf_counter()
     trace_id = str(uuid.uuid4())
@@ -1352,6 +1421,14 @@ def chat(req: ChatRequest, request: Request) -> ChatResponse:
         .replace("{active_course}", active_course)
         .replace("{language_example}", language_example_hint(target_lang))
     )
+    adaptive_hint = adaptive_store.match_hint(safe_query, selected_profile)
+    if adaptive_hint is not None:
+        system_prompt = (
+            f"{system_prompt}\n\n"
+            f"LEARNED ANSWERING PROCESS ({adaptive_hint['pattern_id']}):\n"
+            f"- Process: {adaptive_hint['answering_process']}\n"
+            f"- Prompt Hint: {adaptive_hint['prompt_hint']}"
+        )
     recent_turns = [{"role": t.role.lower(), "content": t.content[:500]} for t in req.history[-4:] if t.role.lower() in {"user", "assistant"} and t.content.strip()]
     messages = [{"role": "system", "content": system_prompt}, *recent_turns, {"role": "user", "content": user_content}]
 
@@ -1400,14 +1477,21 @@ def chat(req: ChatRequest, request: Request) -> ChatResponse:
                 unique_out.append(cite)
         return unique_out
 
+    thinking_level = "medium" if (complexity_tier in {"comprehensive", "exhaustive"} or is_systems_review) else "low"
     thinking_steps: list[str] = [
-        f"Read full question ({len(safe_query.split())} words · {complexity_tier} depth · {max_toks} max tok)",
-        f"Selected prompt profile: {selected_profile} ({prompt_cfg.get('name', selected_profile)})",
+        f"Read & decomposed question ({len(safe_query.split())} words · {complexity_tier} depth · thinking={thinking_level} · {max_toks} max tok)",
+        f"Selected prompt profile: {selected_profile} ({prompt_cfg.get('name', selected_profile)})"
+        + (f" + adaptive hint `{adaptive_hint['pattern_id']}`" if adaptive_hint is not None else ""),
         (
             f"Fetched live MCP connector: {mcp_result.source_name} ({mcp_result.source_url})"
             + (f" · filters: {mcp_result.filters_applied}" if mcp_result.filters_applied else "")
             if mcp_result is not None
-            else (f"Analyzed {len(selected)} grounded excerpt(s) in {active_course}" if selected else f"Analyzed {active_course}")
+            else (
+                f"Analyzed {len(selected)} grounded excerpt(s) in {active_course}"
+                + (f" · {len(linter_findings_list)} static check(s)" if linter_findings_list else "")
+                if selected
+                else f"Analyzed {active_course}"
+            )
         ),
     ]
     verify_p = verify_c = 0
@@ -1424,6 +1508,7 @@ def chat(req: ChatRequest, request: Request) -> ChatResponse:
             top_p=float(decoding.get("top_p", 0.95)),
             max_tokens=max_toks,
             request_id=trace_id,
+            thinking_level=thinking_level,
         )
         raw, used_think_tags = _strip_think_tags(resp.content)
         if not raw:
@@ -1466,6 +1551,7 @@ def chat(req: ChatRequest, request: Request) -> ChatResponse:
             f"Completed fast inline Read-Understand-Verify check ({active_model})"
         )
     except Exception as exc:
+        err_text = "Provider temporarily unavailable." if settings.app_env == "production" else str(exc)
         prov_label = active_provider.title()
         hint = (
             " Ensure Ollama is running (`npm run dev`)."
@@ -1478,11 +1564,11 @@ def chat(req: ChatRequest, request: Request) -> ChatResponse:
             )
         )
         if selected:
-            fallback_ans = f"({prov_label} `{active_model}` error: {exc} — showing top matching excerpt from {active_course})\n\n{selected[0].text}"
+            fallback_ans = f"({prov_label} `{active_model}` error: {err_text} — showing top matching excerpt from {active_course})\n\n{selected[0].text}"
             cites_fb = [Citation(doc_title=c.doc_title, page=c.page, quote=c.text[:240]) for c in selected[:3]]
         else:
             fallback_ans = (
-                f"{prov_label} `{active_model}` is currently unavailable ({exc}).{hint}"
+                f"{prov_label} `{active_model}` is currently unavailable ({err_text}).{hint}"
                 + (f"\n\n{_build_catalog_context()}" if is_catalog_query else "")
             )
             cites_fb = []
@@ -1499,6 +1585,8 @@ def chat(req: ChatRequest, request: Request) -> ChatResponse:
     tot_p = trans_p + resp.prompt_tokens + verify_p
     tot_c = trans_c + resp.completion_tokens + verify_c
     total_lat = ms()
+    top_rag_score = max((c.score for c in selected), default=0.85 if mcp_result is not None else 0.78)
+    confidence_score = round(min(1.0, (0.6 * top_rag_score) + (0.25 if cites_out or mcp_result is not None else 0.15) + (0.15 if verified_flag else 0.0)), 2)
     prompt_limit, tokens_remaining, pool_after = token_rollover_pool.consume(tot_p + tot_c)
     _record_prompt_outcome(selected_profile, total_lat)
     return _reply_and_save(
@@ -1508,7 +1596,7 @@ def chat(req: ChatRequest, request: Request) -> ChatResponse:
             answer=ans_text, citations=cites_out, abstained=abstained_out,
             prompt_tokens=tot_p, completion_tokens=tot_c, total_tokens=tot_p + tot_c,
             cost_usd=round(trans_cost + resp.estimated_cost_usd + verify_cost, 6), latency_ms=total_lat,
-            verified=verified_flag, complexity=complexity_tier, thinking_steps=thinking_steps,
+            verified=verified_flag, complexity=complexity_tier, confidence=confidence_score, thinking_steps=thinking_steps,
             token_budget_limit=prompt_limit, tokens_remaining=tokens_remaining, rollover_pool_tokens=pool_after,
         ),
         safe_query, req.doc_id, prompt_profile=selected_profile,
@@ -1524,7 +1612,7 @@ class StructuredReviewRequest(BaseModel):
     focus: str = "Produce a full file-by-file systems review with summary table, step-by-step flow, and bugs/typos/caveats."
 
 
-@app.post("/api/v1/chat/stream")
+@app.post("/api/v1/chat/stream", dependencies=[Depends(enforce_rate_limit), Depends(require_client_auth)])
 def chat_stream(req: ChatRequest, request: Request) -> Any:
     """Server-Sent Events endpoint that streams predicted next tokens live to clients."""
     from fastapi.responses import StreamingResponse
@@ -1556,7 +1644,7 @@ def chat_stream(req: ChatRequest, request: Request) -> Any:
     return StreamingResponse(_event_gen(), media_type="text/event-stream")
 
 
-@app.post("/api/v1/review")
+@app.post("/api/v1/review", dependencies=[Depends(enforce_rate_limit), Depends(require_admin_auth)])
 def run_structured_review(req: StructuredReviewRequest) -> dict[str, Any]:
     """Run the 4-part structured reviewer pipeline: manifest -> deterministic linter -> synthesis -> coverage audit."""
     allowed_courses = {c.strip().lower() for c in ([*req.courses, req.course] if req.course else req.courses) if c and c.strip()}
@@ -1678,6 +1766,22 @@ def submit_feedback(payload: FeedbackRequest) -> dict[str, Any]:
     feedback_store.append(record)
     qa_store.update_rating(payload.trace_id, payload.rating)
     _record_prompt_rating(payload.trace_id, payload.rating)
+    if payload.rating == 1:
+        matched_qa = next((i for i in qa_store.list_history(limit=50) if i.get("trace_id") == payload.trace_id), None)
+        if matched_qa is not None:
+            q_text = str(matched_qa.get("question") or "")
+            q_kw = [w for w in re.findall(r"[a-z0-9]{4,}", q_text.lower()) if w not in {"what", "which", "where", "explain", "about", "this", "that"}][:6]
+            prof = str(matched_qa.get("prompt_profile") or "rag_policy")
+            if q_kw:
+                adaptive_store.record_pattern(
+                    pattern_id=f"learned_{prof}_{payload.trace_id[:8]}",
+                    profile=prof,
+                    keywords=q_kw,
+                    answering_process=f"Verified `{prof}` flow for {', '.join(q_kw[:3])} ({matched_qa.get('route', 'rag_lookup')}).",
+                    prompt_hint="Follow the verified concise structure with grounded citations and clear beginner-friendly steps.",
+                    source="thumbs_up_feedback",
+                    positive_rating=True,
+                )
     if qa_store._collection is not None:
         try:
             qa_store._collection.database["feedback"].insert_one(dict(record))

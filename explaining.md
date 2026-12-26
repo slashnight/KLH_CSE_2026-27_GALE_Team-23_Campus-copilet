@@ -77,6 +77,7 @@ This guide explains **what every folder and every file** in `campus-policy-copil
 ### RAG & Static Linter (`backend/app/rag/`)
 | File | What It Does & Purpose |
 | :--- | :--- |
+| `backend/app/rag/adaptive_store.py` | Persistent `AdaptivePatternStore` saving newly learned answering processes and prompt hints to `adaptive_patterns.json` and MongoDB `adaptive_patterns` for reuse by all models. |
 | `backend/app/rag/ingest.py` | Multi-format document parser (`.pdf`, `.doc`, `.docx`, `.pptx`, `.xlsx`, `.csv`, `.txt`, `.md`, `.json`), relative `doc_id` hashing, `prune_missing()`, and MongoDB `documents`/`pages`/`chunks` sync. |
 | `backend/app/rag/linter.py` | Deterministic static pre-checker catching duplicate `def` methods, `pip install` typos, hyphen/underscore mismatches, `PRICING` model ID drift, and placeholder credentials, plus `audit_manifest_coverage()`. |
 | `backend/app/rag/retriever.py` | Course-aware IDF-BM25 retriever with strict multi-course checkbox scoping (even round-robin fallback across checked courses), sequential reading order for broad single-file (`doc_id`) queries, and exhaustive all-files coverage. |
@@ -90,8 +91,8 @@ This guide explains **what every folder and every file** in `campus-policy-copil
 
 ## 5. Prompts & Tests (`backend/prompts/` and `backend/tests/`)
 
-- **10 Specialized YAML Prompt Profiles (`backend/prompts/`):** `rag_policy_v1.yaml`, `rag_summary.yaml`, `rag_explainer.yaml`, `rag_comparison.yaml`, `rag_mcp_web.yaml`, `rag_exam_prep.yaml`, `rag_code_lab.yaml`, `rag_policy_rules.yaml`, `rag_quick_fact.yaml`, and `rag_systems_review.yaml` (all synced into MongoDB `prompt_profiles`).
-- **4 Test Modules (`backend/tests/` — 41 tests passing):**
+- **10 Specialized YAML Prompt Profiles + `adaptive_patterns.json` (`backend/prompts/`):** `rag_policy_v1.yaml`, `rag_summary.yaml`, `rag_explainer.yaml`, `rag_comparison.yaml`, `rag_mcp_web.yaml`, `rag_exam_prep.yaml`, `rag_code_lab.yaml`, `rag_policy_rules.yaml`, `rag_quick_fact.yaml`, `rag_systems_review.yaml` (synced into MongoDB `prompt_profiles`), plus `adaptive_patterns.json` storing learned answering processes and prompt hints.
+- **4 Test Modules (`backend/tests/` — 42 tests passing):**
   - `test_api.py` (23 tests): endpoints, auth, rate limiting, Gemini Helium Interactions API, OpenRouter `:free` routing, Normal Chat, 16K rollover pool, deterministic linter, and `POST /api/v1/review`.
   - `test_judge.py` (6 tests): calculators, NL extraction, rubric calibration.
   - `test_retrieval.py` (5 tests): `Hit Rate@5`, `MRR`, traps, metadata filters, multi-format parsers.

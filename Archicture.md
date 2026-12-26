@@ -89,7 +89,7 @@ A **Windows-native** and **cloud-deployable** AI course, coding-lab reviewer, an
 
 ## 3. Model Comparison & Test Results
 
-- **Automated Test Suite (`pytest backend/tests -v`):** **41/41 passed** (`4.54s`) covering API, RAG retrieval, `Hit Rate@5` / `MRR`, abstention traps, security (15/15 adversarial injections blocked), deterministic calculators, MCP connectors, Gemini Helium Interactions API, OpenRouter routing, Normal Chat, 16K rollover pool, deterministic linter, and `POST /api/v1/review`.
+- **Automated Test Suite (`pytest backend/tests -v`):** **42/42 passed** (`6.37s`) covering API, RAG retrieval, `Hit Rate@5` / `MRR`, abstention traps, security (15/15 adversarial injections blocked), deterministic calculators, MCP connectors, Gemini Helium Interactions API, OpenRouter routing, Normal Chat, 16K rollover pool, adaptive patterns store, deterministic linter, and `POST /api/v1/review`.
 - **Frontend Production Build (`npm --prefix frontend run build`):** Passed cleanly (`tsc && vite build`).
 - **Observed Model Behavior:**
   - `openrouter/nvidia/nemotron-3.5-lightning:free`: Fast cloud replies (`~6.8s` for `"hi"`); reasoning model, fixed via `reasoning: {"effort": "low"}` + 16K rollover ceiling.
@@ -158,13 +158,15 @@ campus-policy-copilot/
 │   │   │   └── campus_connectors.py                  # Live filtered connectors (KLH Calendars, ACM Events, ERP)
 │   │   ├── rag/
 │   │   │   ├── __init__.py                           # Marks rag as a Python package
+│   │   │   ├── adaptive_store.py                     # Saves & reuses learned answering processes + prompt hints
 │   │   │   ├── ingest.py                             # Multi-format parser, doc_id hash, pruning & chunks sync
 │   │   │   ├── linter.py                             # Deterministic static bug/typo/drift pre-checker
-│   │   │   └── retriever.py                          # Multi-course IDF-BM25, doc_id ordering & exhaustive search
+│   │   │   └── retriever.py                          # Multi-course IDF-BM25, query expansion & sequential ordering
 │   │   └── tools/
 │   │       ├── __init__.py                           # Marks tools as a Python package
 │   │       └── academic_tools.py                     # Deterministic CGPA, attendance & exam calculators
 │   ├── prompts/
+│   │   ├── adaptive_patterns.json                    # Learned answering processes & prompt hints (auto-updated)
 │   │   ├── rag_code_lab.yaml                         # Code/AWS/CLI/lab walkthrough profile
 │   │   ├── rag_comparison.yaml                       # Side-by-side comparison profile
 │   │   ├── rag_exam_prep.yaml                        # Viva/MCQ/exam revision profile

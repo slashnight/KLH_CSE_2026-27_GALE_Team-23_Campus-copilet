@@ -790,12 +790,17 @@ def search_all_mcp_sources(query: str) -> MCPToolResult | None:
 
     best_result: MCPToolResult | None = None
     best_hits = 0
-    for tool_name, args in (
+    targets = (
         ("fetch_campus_events", {"query": query}),
         ("fetch_academic_calendars", {"query": query}),
         ("fetch_klu_erp_portal", {"topic": "general"}),
-    ):
-        res = call_mcp_tool(tool_name, args)
+    )
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        results = list(pool.map(lambda item: call_mcp_tool(item[0], item[1]), targets))
+
+    for res in results:
         if not res.ok or not res.content:
             continue
         low = res.content.lower()

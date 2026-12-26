@@ -101,7 +101,7 @@ Then open **`http://localhost:5173`** in your browser.
 
 ## Commands to Test Every Model & Routing
 
-### 1. Run Full Automated Test Suite (41 Tests)
+### 1. Run Full Automated Test Suite (42 Tests)
 ```powershell
 .\.venv\Scripts\python.exe -m pytest backend/tests -v
 ```
@@ -124,13 +124,19 @@ foreach ($m in $models) {
   $r = Invoke-RestMethod -Uri http://127.0.0.1:8080/api/v1/chat -Method POST -ContentType "application/json" -Body $body
   Write-Host ("{0,-52} {1,-5} {2,7}ms" -f $m, $(if (-not $r.retrieval_only_mode) {"OK"} else {"FAIL"}), $r.latency_ms)
 }
-```  
-                             (TERMINAL 1)
-### 5. Run the Backend Production(Execution of Docker and python)
-```powershell
-.\.venv\Scripts\python.exe -m uvicorn app.main:app --app-dir backend --reload --port 8080
 ```
-                              (TERMINAL 2)
+
+### 5. Add New Raw Files & Re-Index Chunks
+Put any `.pdf`, `.doc`, `.docx`, `.pptx`, `.xlsx`, `.csv`, `.txt`, `.md`, or `.json` files inside `data/raw_pdfs/<CourseName>/`, then run:
+```powershell
+npm run ingest
+```
+*(Or index any custom folder from anywhere on your PC:)*
+```powershell
+$env:PYTHONPATH="backend"; .\.venv\Scripts\python.exe -m app.rag.ingest --docs-dir "C:\path\to\your\folder" --course "MyCourse"
+```
+This splits every file into `180`-word overlapping chunks, saves them to `data/knowledge_base.json` + MongoDB (`campus_copilot.chunks`), and makes them searchable immediately. While the backend is running, the **1-second background watcher** also auto-indexes files dropped into `data/raw_pdfs/` (or click **Rescan** in the UI).
+
 ### 6. Build Frontend Production Bundle
 ```powershell
 npm --prefix frontend run build
@@ -174,17 +180,18 @@ Invoke-RestMethod http://127.0.0.1:8080/api/v1/models
 ## Key Capabilities
 - **Normal Chat Mode:** Dedicated **Normal Chat** checkbox in the sidebar skips folders/RAG, cache, and MCP websites for instant personal AI chat (with live date and active model context).
 - **16,000-Token Rollover Pool:** Every model gets up to a `16,000`-token ceiling per prompt (`max_tokens`); unused tokens roll over to the next prompt pool (`GET /api/v1/tokens`) and cleanly reset when exhausted.
-- **10 Specialized RAG Prompt Profiles + Deterministic Linter:** Automatically selects from `rag_policy`, `summary`, `explainer`, `comparison`, `mcp_web`, `exam_prep`, `code_lab`, `policy_rules`, `quick_fact`, and `systems_review`. Multi-file/code queries automatically run `backend/app/rag/linter.py` (duplicate methods, `pip install` typos, filename mismatches, pricing drift, placeholder keys) and generate a **Summary Table → File-by-File Breakdown → Bugs, Typos & Caveats** (`POST /api/v1/review`).
-- **Next-Token Streaming:** `POST /api/v1/chat/stream` streams Server-Sent Events (`meta`, `token`, `done`) live.
+- **10 Specialized RAG Prompt Profiles + Adaptive Learning Store + Deterministic Linter:** Automatically selects from `rag_policy`, `summary`, `explainer`, `comparison`, `mcp_web`, `exam_prep`, `code_lab`, `policy_rules`, `quick_fact`, and `systems_review`. Newly learned answering processes and prompt hints are saved in `backend/prompts/adaptive_patterns.json` (and MongoDB `adaptive_patterns`) via thumbs-up feedback or `POST /api/v1/adaptive-prompts` and reused automatically by all models. Multi-file/code queries also run `backend/app/rag/linter.py` (`POST /api/v1/review`).
+- **Adaptive Thinking, Next-Token Streaming & Confidence:** Scales `thinking_level` (`low` / `medium`) automatically by question complexity, streams tokens live via `POST /api/v1/chat/stream`, and scores grounded `confidence` (`0.0–1.0`).
 - **Live MCP Campus Connectors (`backend/app/mcp/`):**
   - **KLH Academic Calendars** (`https://klh.edu.in/academic-calendars/`)
   - **ACM KLH Events** (`https://www.acmklh.com/events.html` + `assets/data.js`, 52 events across `past`, `ongoing`, `upcoming`)
   - **KL University ERP** (`https://newerp.kluniversity.in/`, honestly login-gated)
 - **Nested Course Folder Tree & Live Chunk Watcher:** Multi-course checkboxes (even round-robin fallback across checked courses), sequential reading order for broad single-file (`doc_id`) queries, `30` files / `331` chunks synced every second into MongoDB `campus_copilot.chunks`.
-- **Production Hardening:** Env-driven `CORS_ORIGINS`, optional `ADMIN_API_KEY` (`X-API-Key` / `Authorization: Bearer`), sliding-window IP `RATE_LIMIT_PER_MIN`, `backend/Dockerfile`, `render.yaml`, `frontend/vercel.json`, and `frontend/netlify.toml`.
+- **Production Hardening:** Env-driven `CORS_ORIGINS`, two-tier `ADMIN_API_KEY` + `CLIENT_API_KEY` (`X-API-Key` / `Authorization: Bearer`), sliding-window IP `RATE_LIMIT_PER_MIN`, `/docs` disabled in `APP_ENV=production`, security headers, `backend/Dockerfile`, `render.yaml`, `frontend/vercel.json`, and `frontend/netlify.toml`.
 
 ---
 
 ## Project Documentation
 - **[Archicture.md](./Archicture.md):** Visual system architecture diagram, request pipeline, deployment architecture, model test results, and clean full folder tree.
 - **[explaining.md](./explaining.md):** Folder-by-folder explanation of every file in the repository and its purpose.
+- **[PROJECT_EVAL_AND_DEPLOYMENT.md](./PROJECT_EVAL_AND_DEPLOYMENT.md):** Detailed per-model token usage, routing verification, prompt-selection logic, data flow, and external deployment guide.

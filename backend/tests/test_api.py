@@ -910,6 +910,48 @@ class TestFastAPIGateway(unittest.TestCase):
         self.assertEqual((lim3, rem3, saved3), (11000, 0, 0))
         self.assertEqual(pool.next_limit(), 16000)
 
+    def test_adaptive_patterns_store_persists_and_guides_models(self) -> None:
+        saved = app_main.save_adaptive_prompt(
+            app_main.AdaptivePatternRequest(
+                pattern_id="custom_diagram_flow",
+                profile="explainer",
+                keywords=["architecture", "diagram", "flow"],
+                answering_process="1) High-level block flow -> 2) Component roles -> 3) Verification summary.",
+                prompt_hint="Keep each component description under 2 lines.",
+            )
+        )
+        self.assertEqual(saved["status"], "saved")
+        listed = app_main.list_adaptive_prompts()
+        self.assertTrue(any(p["pattern_id"] == "custom_diagram_flow" for p in listed["patterns"]))
+
+        captured_sys: list[str] = []
+
+        def fake_gen(messages: list[dict[str, str]], **_kw: object) -> LLMResponse:
+            captured_sys.append(messages[0]["content"])
+            return LLMResponse(
+                content="Architecture flow explained cleanly.",
+                provider="openrouter",
+                model="meta-llama/llama-3.3-70b-instruct:free",
+                prompt_tokens=60,
+                completion_tokens=20,
+                total_tokens=80,
+                latency_ms=12.0,
+                estimated_cost_usd=0.0,
+            )
+
+        with patch.object(app_main.llm_client, "generate", side_effect=fake_gen):
+            app_main.chat(
+                app_main.ChatRequest(
+                    query="Explain the architecture diagram flow",
+                    language="en",
+                    normal_chat=True,
+                    bypass_cache=True,
+                ),
+                _fake_request(),  # type: ignore[arg-type]
+            )
+        self.assertIn("custom_diagram_flow", captured_sys[-1])
+        self.assertIn("High-level block flow", captured_sys[-1])
+
     def test_admin_auth_and_rate_limiting_on_write_endpoints(self) -> None:
         from fastapi import HTTPException
         from types import SimpleNamespace
@@ -917,7 +959,9 @@ class TestFastAPIGateway(unittest.TestCase):
         def _req(headers: dict[str, str] | None = None, host: str = "10.0.0.9") -> object:
             return SimpleNamespace(headers=headers or {}, client=SimpleNamespace(host=host))
 
-        with patch.object(app_main.settings, "admin_api_key", "super-secret-key"):
+        with patch.object(app_main.settings, "admin_api_key", "super-secret-key"), patch.object(
+            app_main.settings, "client_api_key", "client-secret-key"
+        ):
             with self.assertRaises(HTTPException) as ctx_missing:
                 app_main.require_admin_auth(_req())  # type: ignore[arg-type]
             self.assertEqual(ctx_missing.exception.status_code, 401)
@@ -925,6 +969,15 @@ class TestFastAPIGateway(unittest.TestCase):
             with self.assertRaises(HTTPException) as ctx_wrong:
                 app_main.require_admin_auth(_req({"x-api-key": "wrong"}))  # type: ignore[arg-type]
             self.assertEqual(ctx_wrong.exception.status_code, 401)
+
+            # Client key cannot access admin-only endpoints
+            with self.assertRaises(HTTPException) as ctx_priv:
+                app_main.require_admin_auth(_req({"x-api-key": "client-secret-key"}))  # type: ignore[arg-type]
+            self.assertEqual(ctx_priv.exception.status_code, 401)
+
+            # Client key (or Admin key) can access client endpoints
+            app_main.require_client_auth(_req({"x-api-key": "client-secret-key"}))  # type: ignore[arg-type]
+            app_main.require_client_auth(_req({"x-api-key": "super-secret-key"}))  # type: ignore[arg-type]
 
             # Both X-API-Key and Authorization: Bearer are accepted
             app_main.require_admin_auth(_req({"x-api-key": "super-secret-key"}))  # type: ignore[arg-type]

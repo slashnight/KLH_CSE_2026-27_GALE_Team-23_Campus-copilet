@@ -312,6 +312,7 @@ class UnifiedLLMClient:
         response_format: dict[str, Any] | None = None,
         trace_id: str | None = None,
         request_id: str | None = None,
+        thinking_level: str | None = None,
     ) -> LLMResponse:
         provider = (provider or self.settings.default_llm_provider).lower().strip()
         model = model or self.settings.default_llm_model
@@ -325,7 +326,9 @@ class UnifiedLLMClient:
                 or os.getenv("GEMINI_USE_INTERACTIONS_API", "false").lower() == "true"
             )
             if use_interactions:
-                content, prompt_tokens, completion_tokens = self._generate_gemini_interaction(messages, model=model)
+                content, prompt_tokens, completion_tokens = self._generate_gemini_interaction(
+                    messages, model=model, thinking_level=thinking_level
+                )
             else:
                 kwargs: dict[str, Any] = {
                     "model": model,
@@ -353,8 +356,9 @@ class UnifiedLLMClient:
                 elif provider == "openrouter" and any(
                     k in model.lower() for k in ("nemotron", "glm-5", "r1", "qwen3")
                 ):
-                    # Keep reasoning brief so free OpenRouter thinking models return fast final text
-                    kwargs["extra_body"] = {"reasoning": {"effort": "low"}}
+                    # Adaptive reasoning effort ("low" for fast chat, "medium" for complex reviews)
+                    effort = thinking_level if thinking_level in {"minimal", "low", "medium"} else "low"
+                    kwargs["extra_body"] = {"reasoning": {"effort": effort}}
                 resp = self._build_sdk_client(provider).chat.completions.create(**kwargs)
                 msg = resp.choices[0].message if resp.choices else None
                 content = (getattr(msg, "content", None) or "") if msg is not None else ""
