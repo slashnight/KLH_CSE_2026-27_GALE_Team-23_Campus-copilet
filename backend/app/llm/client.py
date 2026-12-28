@@ -33,9 +33,20 @@ MODEL_PRICING_PER_1M: dict[str, tuple[float, float]] = {
     "gpt-4o-mini": (0.15, 0.60),
     "gpt-4o": (2.50, 10.00),
     "llama-3.3-70b-versatile": (0.59, 0.79),
+    "llama-3.1-8b-instant": (0.05, 0.08),
+    "llama-4-scout-17b-16e-instruct": (0.11, 0.34),
     "llama-3.3-70b-instruct:free": (0.0, 0.0),
     "glm-5.3:free": (0.0, 0.0),
     "nemotron-3.5-lightning:free": (0.0, 0.0),
+    "nemotron-3-ultra-550b-a55b:free": (0.0, 0.0),
+    "nemotron-3.5-super-vl:free": (0.0, 0.0),
+    "free": (0.0, 0.0),
+    "gpt-oss-120b": (0.0, 0.0),
+    "gpt-oss-20b": (0.0, 0.0),
+    "gpt-oss-safeguard-20b": (0.0, 0.0),
+    "qwen3.8-27b": (0.0, 0.0),
+    "gemini-3.8-flash": (0.0, 0.0),
+    "gemini-3.5-flash-lite": (0.0, 0.0),
 }
 
 _PROVIDER_URLS = {

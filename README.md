@@ -94,14 +94,16 @@ Then open **`http://localhost:5173`** in your browser.
 | **`gemini/gemini-2.0-flash`** | Google Gemini | `https://generativelanguage.googleapis.com/v1beta/openai/` | `GEMINI_API_KEY` | `gemini/*` → `gemini` |
 | **`llama3.2:latest`** | Local Ollama | `http://127.0.0.1:11434/v1` | Local (`$0.00`, offline) | `:` tag or `llama3.2*` (without `/`) → `ollama` |
 | **`qwen3:4b`** | Local Ollama | `http://127.0.0.1:11434/v1` | Local (`$0.00`, offline) | `:` tag or `qwen*` (without `/`) → `ollama` (`<think>` stripped) |
-| **`groq/llama-3.3-70b-versatile`** *(auto-listed)* | Groq | `https://api.groq.com/openai/v1` | `GROQ_API_KEY` *(shown when key set)* | `groq/*` → `groq` |
+| **`groq/llama-3.3-70b-versatile`** *(auto-listed)* | Groq | `https://api.groq.com/openai/v1` | `GROQ_API_KEY` *(free tier, `< 2s`)* | `groq/*` or bare name → `groq` (also primary failover on `429`) |
+| **`groq/llama-3.1-8b-instant`** *(auto-listed)* | Groq | `https://api.groq.com/openai/v1` | `GROQ_API_KEY` *(free tier, `< 1s`)* | Ultra-fast Groq fallback |
+| **`groq/meta-llama/llama-4-scout-17b-16e-instruct`** *(auto-listed)* | Groq | `https://api.groq.com/openai/v1` | `GROQ_API_KEY` *(free tier)* | `groq/*` → `groq` |
 | **`openai/gpt-4o-mini`** *(auto-listed)* | OpenAI | `https://api.openai.com/v1` | `OPENAI_API_KEY` *(shown when key set)* | `openai/*` or `gpt-*` → `openai` |
 
 ---
 
 ## Commands to Test Every Model & Routing
 
-### 1. Run Full Automated Test Suite (42 Tests)
+### 1. Run Full Automated Test Suite (43 Tests)
 ```powershell
 .\.venv\Scripts\python.exe -m pytest backend/tests -v
 ```
@@ -181,7 +183,7 @@ Invoke-RestMethod http://127.0.0.1:8080/api/v1/models
 - **Normal Chat Mode:** Dedicated **Normal Chat** checkbox in the sidebar skips folders/RAG, cache, and MCP websites for instant personal AI chat (with live date and active model context).
 - **16,000-Token Rollover Pool:** Every model gets up to a `16,000`-token ceiling per prompt (`max_tokens`); unused tokens roll over to the next prompt pool (`GET /api/v1/tokens`) and cleanly reset when exhausted.
 - **10 Specialized RAG Prompt Profiles + Adaptive Learning Store + Deterministic Linter:** Automatically selects from `rag_policy`, `summary`, `explainer`, `comparison`, `mcp_web`, `exam_prep`, `code_lab`, `policy_rules`, `quick_fact`, and `systems_review`. Newly learned answering processes and prompt hints are saved in `backend/prompts/adaptive_patterns.json` (and MongoDB `adaptive_patterns`) via thumbs-up feedback or `POST /api/v1/adaptive-prompts` and reused automatically by all models. Multi-file/code queries also run `backend/app/rag/linter.py` (`POST /api/v1/review`).
-- **Adaptive Thinking, Next-Token Streaming & Confidence:** Scales `thinking_level` (`low` / `medium`) automatically by question complexity, streams tokens live via `POST /api/v1/chat/stream`, and scores grounded `confidence` (`0.0–1.0`).
+- **Automatic `429` Cloud Failover:** If a chosen cloud model hits a rate limit (`429`) or temporary error, the backend automatically retries the next configured free model (`Groq → OpenRouter free pool`) and logs the switch in `thinking_steps`.
 - **Live MCP Campus Connectors (`backend/app/mcp/`):**
   - **KLH Academic Calendars** (`https://klh.edu.in/academic-calendars/`)
   - **ACM KLH Events** (`https://www.acmklh.com/events.html` + `assets/data.js`, 52 events across `past`, `ongoing`, `upcoming`)

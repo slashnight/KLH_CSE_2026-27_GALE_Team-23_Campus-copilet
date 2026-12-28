@@ -3,17 +3,30 @@
 # ==============================================================================
 .env
 .env.*
+*.env
 !.env.example
 *.pem
 *.key
 *.p12
 *.pfx
 *.crt
+*.jks
+*.keystore
 *.secret
+*.token
+.netrc
+.npmrc
+.pypirc
+*.tfvars
+*.tfstate
+*.tfstate.*
+docker-compose.override.yml
 *credentials*.json
 *service-account*.json
 *secrets*.json
+*apikey*.json
 secrets/
+commands.txt
 
 # ==============================================================================
 # 2. Local Generated Index, Code Dumps, Logs & Database Dumps

@@ -199,15 +199,33 @@ class DualStoreIngestor:
         return hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
 
     def load_store(self) -> int:
-        if not self.store_path.exists():
-            return 0
-        try:
-            payload = json.loads(self.store_path.read_text(encoding="utf-8"))
-            self.in_memory_docs = list(payload.get("documents", []))
-            self.in_memory_chunks = [DocumentChunk(**c) for c in payload.get("chunks", [])]
-            return len(self.in_memory_chunks)
-        except Exception:
-            return 0
+        if self.store_path.exists():
+            try:
+                payload = json.loads(self.store_path.read_text(encoding="utf-8"))
+                self.in_memory_docs = list(payload.get("documents", []))
+                self.in_memory_chunks = [DocumentChunk(**c) for c in payload.get("chunks", [])]
+                if self.in_memory_chunks:
+                    return len(self.in_memory_chunks)
+            except Exception:
+                pass
+
+        # In Docker/cloud deployments without local knowledge_base.json, hydrate from MongoDB Atlas
+        mongo_db = self._get_mongo_db()
+        if mongo_db is not None:
+            try:
+                docs = list(mongo_db["documents"].find({}, {"_id": 0}))
+                raw_chunks = list(mongo_db["chunks"].find({}, {"_id": 0}))
+                if docs and raw_chunks:
+                    allowed_fields = set(DocumentChunk.__dataclass_fields__.keys())
+                    self.in_memory_docs = docs
+                    self.in_memory_chunks = [
+                        DocumentChunk(**{k: v for k, v in ch.items() if k in allowed_fields})
+                        for ch in raw_chunks
+                    ]
+                    return len(self.in_memory_chunks)
+            except Exception:
+                pass
+        return 0
 
     def save_store(self) -> None:
         if self.settings.app_env == "test":
@@ -257,6 +275,9 @@ class DualStoreIngestor:
 
     def prune_missing(self) -> int:
         """Remove documents/chunks whose source_path no longer exists on disk or duplicate doc_titles."""
+        if self.settings.app_env.lower().strip() == "production":
+            # Never prune MongoDB Atlas records inside ephemeral containers lacking local raw_pdfs
+            return 0
         stale_ids: set[str] = set()
         kept_docs: list[dict[str, Any]] = []
         seen_titles: dict[str, dict[str, Any]] = {}

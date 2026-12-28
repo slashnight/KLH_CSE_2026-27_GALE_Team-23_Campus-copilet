@@ -852,7 +852,7 @@ export default function App() {
 
                       {msg.data?.retrieval_only_mode && (
                         <div className="rounded-lg border border-amber-700/50 bg-amber-950/40 px-3 py-1.5 text-xs text-amber-200 flex items-center gap-1.5">
-                          <AlertTriangle className="w-3.5 h-3.5 shrink-0" /> Showing direct excerpt (Ollama {selectedModel} unreachable or budget capped).
+                          <AlertTriangle className="w-3.5 h-3.5 shrink-0" /> Showing fallback ({msg.data.llm_model || selectedModel} unavailable, rate-limited, or budget capped).
                         </div>
                       )}
 

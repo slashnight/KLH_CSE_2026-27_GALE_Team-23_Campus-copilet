@@ -89,7 +89,7 @@ A **Windows-native** and **cloud-deployable** AI course, coding-lab reviewer, an
 
 ## 3. Model Comparison & Test Results
 
-- **Automated Test Suite (`pytest backend/tests -v`):** **42/42 passed** (`6.37s`) covering API, RAG retrieval, `Hit Rate@5` / `MRR`, abstention traps, security (15/15 adversarial injections blocked), deterministic calculators, MCP connectors, Gemini Helium Interactions API, OpenRouter routing, Normal Chat, 16K rollover pool, adaptive patterns store, deterministic linter, and `POST /api/v1/review`.
+- **Automated Test Suite (`pytest backend/tests -v`):** **43/43 passed** (`6.68s`) covering API, RAG retrieval, `Hit Rate@5` / `MRR`, abstention traps, security (15/15 adversarial injections blocked), deterministic calculators, MCP connectors, Gemini Helium Interactions API, OpenRouter routing, Groq models & automatic `429` failover, Normal Chat, 16K rollover pool, adaptive patterns store, deterministic linter, and `POST /api/v1/review`.
 - **Frontend Production Build (`npm --prefix frontend run build`):** Passed cleanly (`tsc && vite build`).
 - **Observed Model Behavior:**
   - `openrouter/nvidia/nemotron-3.5-lightning:free`: Fast cloud replies (`~6.8s` for `"hi"`); reasoning model, fixed via `reasoning: {"effort": "low"}` + 16K rollover ceiling.

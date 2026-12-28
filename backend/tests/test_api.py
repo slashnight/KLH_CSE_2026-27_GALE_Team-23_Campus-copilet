@@ -798,7 +798,7 @@ class TestFastAPIGateway(unittest.TestCase):
         ), patch.object(app_main.settings, "openrouter_api_key", "sk-or-test-key"):
             models = app_main.list_available_models()["models"]
             names = {m["name"] for m in models}
-            self.assertIn("groq/llama-3.3-70b-versatile", names)
+            self.assertIn("groq/openai/gpt-oss-120b", names)
             self.assertIn("gemini/gemini-helium", names)
             self.assertIn("gemini/gemini-2.0-flash", names)
             self.assertIn("openrouter/z-ai/glm-5.3:free", names)
@@ -951,6 +951,52 @@ class TestFastAPIGateway(unittest.TestCase):
             )
         self.assertIn("custom_diagram_flow", captured_sys[-1])
         self.assertIn("High-level block flow", captured_sys[-1])
+
+    def test_groq_models_and_automatic_429_failover(self) -> None:
+        with patch.object(app_main.settings, "groq_api_key", "gsk-live-test"):
+            models = app_main.list_available_models()["models"]
+            names = {m["name"] for m in models}
+            self.assertIn("groq/openai/gpt-oss-120b", names)
+            self.assertIn("groq/openai/gpt-oss-20b", names)
+            self.assertIn("groq/qwen/qwen3.8-27b", names)
+            self.assertEqual(
+                app_main._parse_provider_model("groq/openai/gpt-oss-120b"),
+                ("groq", "openai/gpt-oss-120b"),
+            )
+
+            attempts: list[tuple[str, str]] = []
+
+            def fake_failover(messages: list[dict[str, str]], **kw: object) -> LLMResponse:
+                p, m_name = str(kw.get("provider")), str(kw.get("model"))
+                attempts.append((p, m_name))
+                if p == "openrouter":
+                    raise RuntimeError("Error code: 429 - Provider returned error")
+                return LLMResponse(
+                    content="Hi! Answered cleanly via Groq failover.",
+                    provider=p,
+                    model=m_name,
+                    prompt_tokens=30,
+                    completion_tokens=10,
+                    total_tokens=40,
+                    latency_ms=120.0,
+                    estimated_cost_usd=0.0,
+                )
+
+            with patch.object(app_main.llm_client, "generate", side_effect=fake_failover):
+                res = app_main.chat(
+                    app_main.ChatRequest(
+                        query="hi",
+                        model="openrouter/z-ai/glm-5.3:free",
+                        normal_chat=True,
+                        bypass_cache=True,
+                    ),
+                    _fake_request(),  # type: ignore[arg-type]
+                )
+            self.assertEqual(attempts[0], ("openrouter", "z-ai/glm-5.3:free"))
+            self.assertEqual(attempts[1], ("groq", "openai/gpt-oss-120b"))
+            self.assertEqual(res.llm_model, "groq/openai/gpt-oss-120b")
+            self.assertIn("Groq failover", res.answer)
+            self.assertTrue(any("Auto-failover" in s for s in res.thinking_steps))
 
     def test_admin_auth_and_rate_limiting_on_write_endpoints(self) -> None:
         from fastapi import HTTPException

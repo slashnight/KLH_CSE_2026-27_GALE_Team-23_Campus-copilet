@@ -10,6 +10,7 @@ import ipaddress
 import re
 import socket
 import time
+import urllib.error
 import urllib.request
 from datetime import date, datetime
 from html.parser import HTMLParser
@@ -173,10 +174,20 @@ class _ReadableHTMLParser(HTMLParser):
         return "\n".join(clean)
 
 
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Re-validate every HTTP redirect target against SSRF/private-IP rules."""
+
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
+        if not _is_safe_public_url(newurl):
+            raise urllib.error.HTTPError(newurl, 403, "Blocked unsafe redirect target", headers, fp)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def _fetch_html(url: str, timeout: float = 20.0) -> tuple[str, str]:
-    """Fetch a public webpage and return (final_url, html_text)."""
+    """Fetch a public webpage safely (re-validating redirects) and return (final_url, html_text)."""
+    opener = urllib.request.build_opener(_SafeRedirectHandler())
     req = urllib.request.Request(url, headers={"User-Agent": _USER_AGENT, "Accept": "text/html,*/*"})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with opener.open(req, timeout=timeout) as resp:
         final_url = str(resp.geturl() or url)
         charset = resp.headers.get_content_charset() or "utf-8"
         body = resp.read(512_000).decode(charset, errors="replace")
@@ -542,12 +553,14 @@ def _is_safe_public_url(url: str) -> bool:
             ip = ipaddress.ip_address(host)
             return ip.is_global
         except ValueError:
-            # Resolve hostname safely to block DNS rebinding to private IPs
+            # Resolve ALL addresses and fail closed to block DNS rebinding / dual-record SSRF
             try:
-                addr = socket.getaddrinfo(host, None)[0][4][0]
-                return ipaddress.ip_address(addr).is_global
+                infos = socket.getaddrinfo(host, None)
+                if not infos:
+                    return False
+                return all(ipaddress.ip_address(info[4][0]).is_global for info in infos)
             except Exception:
-                return True
+                return False
     except Exception:
         return False
 

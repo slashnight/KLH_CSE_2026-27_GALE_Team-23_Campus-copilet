@@ -325,7 +325,8 @@ def select_prompt_profile(
 
 if settings.app_env != "test":
     _sync_prompts_to_mongo()
-    _start_chunk_watcher_background(interval_sec=1.0)
+    if settings.app_env.lower().strip() != "production":
+        _start_chunk_watcher_background(interval_sec=1.0)
 
 
 _IS_PROD = settings.app_env.lower().strip() == "production"
@@ -361,9 +362,14 @@ def _extract_api_key(request: Request) -> str:
 
 
 def require_admin_auth(request: Request) -> None:
-    """Enforce ADMIN_API_KEY on write/admin endpoints whenever configured (no-op if blank in local dev)."""
+    """Enforce ADMIN_API_KEY on write/admin endpoints; fail closed in production if unset."""
     expected = settings.admin_api_key.strip()
     if not expected:
+        if _IS_PROD:
+            raise HTTPException(
+                status_code=503,
+                detail="Admin endpoints are locked because ADMIN_API_KEY is not configured in production.",
+            )
         return
     provided = _extract_api_key(request)
     if not provided or not hmac.compare_digest(provided, expected):
@@ -389,18 +395,29 @@ def require_client_auth(request: Request) -> None:
         )
 
 
+_MAX_RATE_BUCKETS = 5000
+
+
 def enforce_rate_limit(request: Request) -> None:
-    """Lightweight in-memory sliding-window IP rate limiter for write/admin endpoints."""
+    """Bounded in-memory sliding-window IP rate limiter (safe against memory growth & dev header spoofing)."""
     limit = settings.rate_limit_per_min
     if limit <= 0:
         return
+    peer_ip = request.client.host if request.client else "unknown"
     client_ip = (
-        (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
-        or (request.client.host if request.client else "unknown")
+        (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()[:64] or peer_ip
+        if _IS_PROD
+        else peer_ip
     )
     now = time.monotonic()
     cutoff = now - 60.0
     with _RATE_LOCK:
+        if len(_RATE_BUCKETS) > _MAX_RATE_BUCKETS:
+            stale = [k for k, v in _RATE_BUCKETS.items() if not v or v[-1] <= cutoff]
+            for k in stale:
+                _RATE_BUCKETS.pop(k, None)
+            while len(_RATE_BUCKETS) > _MAX_RATE_BUCKETS:
+                _RATE_BUCKETS.pop(next(iter(_RATE_BUCKETS)), None)
         bucket = _RATE_BUCKETS.setdefault(client_ip, deque())
         while bucket and bucket[0] <= cutoff:
             bucket.popleft()
@@ -412,8 +429,30 @@ def enforce_rate_limit(request: Request) -> None:
         bucket.append(now)
 
 
+def _has_real_key(val: str) -> bool:
+    v = (val or "").strip()
+    return bool(v) and not v.upper().startswith(("SET_PRIVATE_", "REPLACE_WITH_")) and v.lower() != "your_key_here"
+
+
+def _build_failover_chain(primary_provider: str, primary_model: str) -> list[tuple[str, str]]:
+    """Return backup free cloud models to try automatically on HTTP 429 or temporary outages."""
+    chain: list[tuple[str, str]] = []
+    if _has_real_key(settings.groq_api_key):
+        chain.append(("groq", "openai/gpt-oss-120b"))
+        chain.append(("groq", "openai/gpt-oss-20b"))
+        chain.append(("groq", "qwen/qwen3.8-27b"))
+    if _has_real_key(settings.openrouter_api_key):
+        chain.append(("openrouter", "openrouter/free"))
+        chain.append(("openrouter", "meta-llama/llama-3.3-70b-instruct:free"))
+        chain.append(("openrouter", "nvidia/nemotron-3.5-lightning:free"))
+    return [
+        pair for pair in chain
+        if not (pair[0] == primary_provider.lower() and pair[1] == primary_model)
+    ][:4]
+
+
 def _parse_provider_model(raw_model: str | None) -> tuple[str, str]:
-    """Support 'provider/model', OpenRouter vendor/model[:free], local Ollama tags, and Gemini models."""
+    """Support 'provider/model', Groq models, OpenRouter vendor/model[:free], Ollama tags, and Gemini."""
     cleaned = (raw_model or "").strip()
     if "/" in cleaned:
         prefix, rest = cleaned.split("/", 1)
@@ -426,6 +465,8 @@ def _parse_provider_model(raw_model: str | None) -> tuple[str, str]:
     low = cleaned.lower()
     if low.endswith(":free"):
         return "openrouter", cleaned
+    if low in {"llama-3.3-70b-versatile", "llama-3.1-8b-instant"} or low.startswith("llama-4-"):
+        return "groq", cleaned
     if ":" in low or low.startswith(("llama3.2", "qwen", "mistral", "gemma", "phi")):
         return "ollama", cleaned
     if low.startswith("gemini"):
@@ -711,7 +752,7 @@ def _strip_think_tags(text: str) -> tuple[str, bool]:
     return text.strip(), False
 
 
-@app.get("/api/v1/models")
+@app.get("/api/v1/models", dependencies=[Depends(require_client_auth)])
 def list_available_models() -> dict[str, Any]:
     """List installed Ollama models and any configured cloud provider models so users can switch per question."""
     ollama = (
@@ -737,19 +778,32 @@ def list_available_models() -> dict[str, Any]:
         for name in all_names
     ]
     cloud_catalog = (
-        ("openrouter", settings.openrouter_api_key, "openrouter/z-ai/glm-5.3:free", "OpenRouter GLM 5.3 (Free)"),
+        # Groq Free Tier (10 RPM / 100 RPD per model, ultra-fast)
+        ("groq", settings.groq_api_key, "groq/openai/gpt-oss-120b", "Cloud Groq GPT-OSS 120B (~500 tok/s, Free tier)"),
+        ("groq", settings.groq_api_key, "groq/openai/gpt-oss-20b", "Cloud Groq GPT-OSS 20B (~1,000 tok/s, Free tier)"),
+        ("groq", settings.groq_api_key, "groq/qwen/qwen3.8-27b", "Cloud Groq Qwen 3.8 27B (Free tier)"),
+        ("groq", settings.groq_api_key, "groq/openai/gpt-oss-safeguard-20b", "Cloud Groq GPT-OSS Safeguard 20B (Free tier)"),
+        # OpenRouter Free Tier (20 RPM / 50 RPD, 1000 RPD after $10 lifetime credit)
+        ("openrouter", settings.openrouter_api_key, "openrouter/openrouter/free", "OpenRouter Auto Free Router (picks live free model)"),
+        ("openrouter", settings.openrouter_api_key, "openrouter/z-ai/glm-5.3:free", "OpenRouter GLM 5.3 (Free, 1M ctx)"),
+        ("openrouter", settings.openrouter_api_key, "openrouter/nvidia/nemotron-3-ultra-550b-a55b:free", "OpenRouter Nemotron 3 Ultra 550B (Free, 1M ctx)"),
+        ("openrouter", settings.openrouter_api_key, "openrouter/nvidia/nemotron-3.5-super-vl:free", "OpenRouter Nemotron 3.5 Super VL (Free, 1M ctx)"),
         ("openrouter", settings.openrouter_api_key, "openrouter/nvidia/nemotron-3.5-lightning:free", "OpenRouter Nemotron 3.5 Lightning (Free)"),
         ("openrouter", settings.openrouter_api_key, "openrouter/meta-llama/llama-3.3-70b-instruct:free", "OpenRouter Llama 3.3 70B (Free)"),
         ("openrouter", settings.openrouter_api_key, "openrouter/google/gemini-helium", "OpenRouter Gemini Helium"),
         ("openrouter", settings.openrouter_api_key, "openrouter/~google/gemini-flash-latest", "OpenRouter Gemini Flash (Latest)"),
         ("openrouter", settings.openrouter_api_key, "openrouter/google/gemini-4-hydrogen", "OpenRouter Gemini 4 Hydrogen"),
-        ("groq", settings.groq_api_key, "groq/llama-3.3-70b-versatile", "Cloud Groq (ultra-fast <2s inference)"),
+        # Google AI Studio / Gemini Direct
+        ("gemini", settings.gemini_api_key, "gemini/gemini-3.8-flash", "Google Gemini 3.8 Flash (AI Studio free tier)"),
+        ("gemini", settings.gemini_api_key, "gemini/gemini-3.5-flash-lite", "Google Gemini 3.5 Flash-Lite (AI Studio free tier)"),
+        ("gemini", settings.gemini_api_key, "gemini/gemini-4-hydrogen", "Google Gemini 4 Hydrogen (AI Studio)"),
         ("gemini", settings.gemini_api_key, "gemini/gemini-helium", "Cloud Gemini Helium (Interactions API, low thinking)"),
         ("gemini", settings.gemini_api_key, "gemini/gemini-2.0-flash", "Cloud Google Gemini 2.0 Flash (<2s inference)"),
+        # OpenAI Direct
         ("openai", settings.openai_api_key, "openai/gpt-4o-mini", "Cloud OpenAI GPT-4o mini (<3s inference)"),
     )
     for prov, key, full_name, desc in cloud_catalog:
-        if key:
+        if _has_real_key(key):
             items.append(
                 {
                     "name": full_name,
@@ -774,7 +828,7 @@ class WarmModelRequest(BaseModel):
     model: str = Field(..., min_length=1)
 
 
-@app.post("/api/v1/models/warm")
+@app.post("/api/v1/models/warm", dependencies=[Depends(enforce_rate_limit), Depends(require_admin_auth)])
 def warm_selected_model(payload: WarmModelRequest) -> dict[str, Any]:
     """Pre-load the chosen Ollama model into RAM at 16K context so the next question answers immediately."""
     target = payload.model.strip()
@@ -1500,19 +1554,43 @@ def chat(req: ChatRequest, request: Request) -> ChatResponse:
     is_non_english = target_lang not in {"en", "auto"}
 
     try:
-        resp = llm_client.generate(
-            messages=messages,
-            provider=active_provider,
-            model=active_model,
-            temperature=float(decoding.get("temperature", 0.1)),
-            top_p=float(decoding.get("top_p", 0.95)),
-            max_tokens=max_toks,
-            request_id=trace_id,
-            thinking_level=thinking_level,
-        )
-        raw, used_think_tags = _strip_think_tags(resp.content)
-        if not raw:
-            raise RuntimeError("Empty response from LLM.")
+        candidates_llm = [(active_provider, active_model)]
+        if active_provider in {"openrouter", "groq", "gemini"}:
+            candidates_llm.extend(_build_failover_chain(active_provider, active_model))
+
+        resp = None
+        raw = ""
+        used_think_tags = False
+        last_exc: Exception | None = None
+        for idx_llm, (cand_prov, cand_model) in enumerate(candidates_llm):
+            try:
+                cur_resp = llm_client.generate(
+                    messages=messages,
+                    provider=cand_prov,
+                    model=cand_model,
+                    temperature=float(decoding.get("temperature", 0.1)),
+                    top_p=float(decoding.get("top_p", 0.95)),
+                    max_tokens=max_toks,
+                    request_id=trace_id,
+                    thinking_level=thinking_level,
+                )
+                cur_raw, cur_think = _strip_think_tags(cur_resp.content)
+                if not cur_raw:
+                    raise RuntimeError("Empty response from LLM.")
+                resp, raw, used_think_tags = cur_resp, cur_raw, cur_think
+                if idx_llm > 0:
+                    thinking_steps.append(
+                        f"Auto-failover from {active_provider}/{active_model} -> {cand_prov}/{cand_model}"
+                    )
+                    active_provider, active_model = cand_prov, cand_model
+                    model_label = f"{active_provider}/{active_model}"
+                break
+            except Exception as exc_try:
+                last_exc = exc_try
+                continue
+
+        if resp is None or not raw:
+            raise last_exc or RuntimeError("Empty response from LLM.")
         if used_think_tags:
             thinking_steps.append(f"Completed internal reasoning trace ({active_model})")
 
@@ -1560,7 +1638,12 @@ def chat(req: ChatRequest, request: Request) -> ChatResponse:
                 " Your Gemini API key's project needs billing enabled (https://aistudio.google.com/billing) — "
                 "or switch the model dropdown to `llama3.2:latest` / `qwen3:4b` (local Ollama)."
                 if active_provider == "gemini" and ("403" in str(exc) or "billing" in str(exc).lower() or "free tier" in str(exc).lower())
-                else f" Check your {prov_label} API key / connection or switch to another model in the dropdown."
+                else (
+                    " This free OpenRouter model is temporarily rate-limited (HTTP 429). Wait 15–30 seconds and retry, "
+                    "or switch to another model in the dropdown (e.g., `meta-llama/llama-3.3-70b-instruct:free` or `nvidia/nemotron-3.5-lightning:free`)."
+                    if "429" in str(exc) or "rate" in str(exc).lower()
+                    else f" Check your {prov_label} API key / connection or switch to another model in the dropdown."
+                )
             )
         )
         if selected:
@@ -1744,7 +1827,10 @@ async def ingest_document(
     upload_dir = (Path(tempfile.gettempdir()) / "cpc_uploads" / safe_course) if settings.app_env == "test" else (settings.resolve_path("data/raw_pdfs") / safe_course)
     upload_dir.mkdir(parents=True, exist_ok=True)
     dest = upload_dir / Path(file.filename).name
-    dest.write_bytes(await file.read())
+    raw_bytes = await file.read(25 * 1024 * 1024 + 1)
+    if len(raw_bytes) > 25 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="Uploaded file exceeds the 25 MB safety limit.")
+    dest.write_bytes(raw_bytes)
     summary = ingestor.ingest_file(dest, doc_title=f"{safe_course}/{dest.name}", course=safe_course, regulation_year=regulation_year, batch=batch, status=status, effective_date=effective_date)
     retriever.set_chunks(ingestor.in_memory_chunks)
     return {"status": "ingested", **summary}
@@ -1752,6 +1838,11 @@ async def ingest_document(
 
 @app.post("/api/v1/ingest-folder", dependencies=[Depends(enforce_rate_limit), Depends(require_admin_auth)])
 def ingest_folder(payload: FolderIngestRequest) -> dict[str, Any]:
+    if _IS_PROD:
+        raise HTTPException(
+            status_code=403,
+            detail="Server folder ingestion is disabled in production. Use POST /api/v1/ingest to upload files securely.",
+        )
     folder = Path(payload.folder_path.strip().strip('"'))
     if not folder.is_dir():
         raise HTTPException(status_code=400, detail=f"Windows folder not found: {folder}")
@@ -1760,7 +1851,7 @@ def ingest_folder(payload: FolderIngestRequest) -> dict[str, Any]:
     return {"status": "indexed", **result}
 
 
-@app.post("/api/v1/feedback")
+@app.post("/api/v1/feedback", dependencies=[Depends(enforce_rate_limit), Depends(require_client_auth)])
 def submit_feedback(payload: FeedbackRequest) -> dict[str, Any]:
     record = {"trace_id": payload.trace_id, "rating": payload.rating, "comment": payload.comment, "timestamp": datetime.now(timezone.utc).isoformat()}
     feedback_store.append(record)
